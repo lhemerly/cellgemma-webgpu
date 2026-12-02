@@ -18,6 +18,11 @@ const bridge = new WasmBridge();
 const LOCAL_MODEL = "/models/cellgemma-e4b-q4/manifest.json";
 const HOSTED_MODEL = "https://huggingface.co/lhemerly/cellgemma-e4b-q4-webgpu/resolve/main/manifest.json";
 const isPublicDemo = location.hostname === "lhemerly.github.io";
+const PRECISIONS = {
+  q4: { label: "Q4", local: LOCAL_MODEL, pleMode: "cpu", budgetGiB: 8 },
+  q8: { label: "Q8", local: "/models/cellgemma-e4b-q8/manifest.json", pleMode: "cpu", budgetGiB: 8 },
+  bf16: { label: "BF16", local: "/models/cellgemma-e4b-bf16/manifest.json", pleMode: "gpu", budgetGiB: 24 },
+};
 const esc = value => String(value).replace(/[&<>"']/g, c => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
 }[c]));
@@ -37,7 +42,9 @@ const state = {
   selectedControlId: DEFAULT_CONTROL_PROFILES[0].id,
   activeControlTab: "source", // "source" | "meanglobal"
   kgGenes: { ...DEFAULT_KG_GENES },
+  precision: "q4",
   pleMode: "cpu",
+  loadingModel: false,
   activeChart: "volcano",
   isRunning: false,
   queue: [],
@@ -51,7 +58,7 @@ const $ = (id) => document.getElementById(id);
 
 function formatBytes(bytes) {
   if (!bytes || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB"];
+  const units = ["B", "KiB", "MiB", "GiB"];
   let i = 0;
   let v = bytes;
   while (v >= 1024 && i < units.length - 1) {
@@ -69,10 +76,7 @@ function activeControl() {
 // Initialization
 // ============================================================================
 async function initApp() {
-  if (isPublicDemo) {
-    $("manifest-url").value = HOSTED_MODEL;
-    $("btn-load-url").textContent = "Download and load model";
-  }
+  applyPrecision("q4");
   initMoleculeLibrary();
   initDatasets();
   initControls();
@@ -87,11 +91,33 @@ async function initApp() {
 
   const diag = await bridge.init();
   updateDiagnosticsUi(diag);
-  if (isPublicDemo) {
-    $("auto-detect-note").textContent = "Model files are served by Hugging Face. Inference runs in this browser. Use a desktop browser with WebGPU.";
-  } else {
-    await autoDetectLocalAssets();
-  }
+  if (!isPublicDemo) await autoDetectLocalAssets();
+}
+
+function applyPrecision(key) {
+  const selection = PRECISIONS[key];
+  if (!selection) return;
+  state.precision = key;
+  state.pleMode = selection.pleMode;
+  $("ple-toggle").value = selection.pleMode;
+  $("ple-toggle").disabled = key === "bf16";
+  $("manifest-url").value = isPublicDemo ? (key === "q4" ? HOSTED_MODEL : "") : selection.local;
+  $("btn-load-url").textContent = isPublicDemo && key === "q4" ? "Download and load model" : "Load from URL";
+  $("precision-note").textContent = key === "bf16"
+    ? "BF16 uses GPU-resident weights. A 24 GiB GPU is a practical target; choose a packaged BF16 folder or manifest URL."
+    : isPublicDemo && key === "q8"
+      ? "Use a packaged Q8 folder or paste its manifest URL. CPU offload reduces GPU memory use."
+      : "Inference runs in this browser. CPU offload reduces GPU memory use.";
+  if (bridge.modelLoaded) $("auto-detect-note").textContent =
+    "The current model stays loaded until you load the new selection.";
+}
+function setLoading(loading) {
+  state.loadingModel = loading;
+  for (const id of ["btn-load-url","btn-fs-picker","folder-picker","precision-select","btn-run"]) $(id).disabled = loading;
+  $("ple-toggle").disabled = loading || state.precision === "bf16";
+}
+function canLoad() {
+  return !state.loadingModel && !state.isRunning;
 }
 
 function updateDiagnosticsUi(diag) {
@@ -183,9 +209,15 @@ async function autoDetectLocalAssets() {
 // ============================================================================
 // VRAM Meter
 // ============================================================================
-function updateVramMeter() {
-  const stats = bridge.getVramStats(state.pleMode);
-  const budget = stats.budgetBytes || 8573157376;
+function updateVramMeter(progress = null) {
+  const stats = progress || (bridge.modelLoaded ? bridge.getVramStats(state.pleMode) : null);
+  const budget = PRECISIONS[state.precision].budgetGiB * 1024 ** 3;
+  if (!stats) {
+    for (const id of ["seg-weights","seg-ple","seg-kv","seg-scratch"]) $(id).style.width = "0%";
+    $("vram-numbers").textContent = "Load a model to see its GPU allocations.";
+    $("ple-mode-label").textContent = state.pleMode === "cpu" ? "CPU offload" : "GPU";
+    return;
+  }
   const pct = (bytes) => `${Math.min(100, (bytes / budget) * 100).toFixed(2)}%`;
 
   $("seg-weights").style.width = pct(stats.weightsBytes);
@@ -193,8 +225,7 @@ function updateVramMeter() {
   $("seg-kv").style.width = pct(stats.kvCacheBytes);
   $("seg-scratch").style.width = pct(stats.scratchBytes);
 
-  const headroom = Math.max(0, budget - stats.totalAllocatedBytes);
-  $("vram-numbers").textContent = `${formatBytes(stats.totalAllocatedBytes)} / ${formatBytes(budget)} (${formatBytes(headroom)} headroom)`;
+  $("vram-numbers").textContent = `${formatBytes(stats.totalAllocatedBytes)} allocated by the engine`;
   $("ple-mode-label").textContent = stats.pleMode === "cpu" ? "CPU-offload" : "GPU";
 }
 
@@ -472,9 +503,10 @@ function getControlExprMap() {
 }
 
 async function runSingleExperiment(customLabel = null, customRequest = null) {
+  if (state.loadingModel || state.isRunning) return;
   if (!bridge.modelLoaded) {
     $("run-status-line").textContent =
-      "Model not loaded yet — load /models/cellgemma-e4b-q4/manifest.json or pick a local folder above.";
+      "Model not loaded yet. Choose a checkpoint in Model & GPU Setup.";
     $("run-status-line").style.color = "var(--warn)";
     return;
   }
@@ -694,13 +726,17 @@ function wireEvents() {
       prog.phase === "shard"
         ? `Shard ${prog.shardIndex}/${prog.totalShards}: ${prog.shardFile}`
         : `Phase: ${prog.phase}`;
-    if (prog.vram) updateVramMeter();
+    if (prog.vram) updateVramMeter(prog.vram);
   };
 
   $("btn-load-url").addEventListener("click", async () => {
+    if (!canLoad()) return;
     const url = $("manifest-url").value.trim();
-    const btn = $("btn-load-url");
-    btn.disabled = true;
+    if (!url) {
+      $("auto-detect-note").textContent = "Enter a manifest URL or choose a local model folder.";
+      return;
+    }
+    setLoading(true);
     try {
       $("pill-model").textContent = "Model: loading...";
       $("pill-model").className = "status-pill warn";
@@ -740,13 +776,14 @@ function wireEvents() {
       $("pill-model").className = "status-pill err";
       $("auto-detect-note").textContent = err?.message || String(err);
     } finally {
-      btn.disabled = false;
+      setLoading(false);
     }
   });
 
   $("folder-picker").addEventListener("change", async (ev) => {
     const files = Array.from(ev.target.files || []);
-    if (files.length === 0) return;
+    if (files.length === 0 || !canLoad()) return;
+    setLoading(true);
     try {
       $("pill-model").textContent = "Model: loading...";
       await bridge.loadFromFiles(files, { pleMode: state.pleMode, onProgress });
@@ -756,17 +793,23 @@ function wireEvents() {
     } catch (err) {
       $("pill-model").textContent = "Model: error";
       $("pill-model").className = "status-pill err";
-      $("auto-detect-note").textContent = err.message;
+      $("auto-detect-note").textContent = err?.message || String(err);
+    } finally {
+      ev.target.value = "";
+      setLoading(false);
     }
   });
 
   $("btn-fs-picker").addEventListener("click", async () => {
+    if (!canLoad()) return;
     if (!window.showDirectoryPicker) {
       $("auto-detect-note").textContent = "File System Access API not supported in this browser; use folder input.";
       return;
     }
+    setLoading(true);
     try {
       const dirHandle = await window.showDirectoryPicker();
+      $("pill-model").textContent = "Model: loading...";
       const files = [];
       async function walk(handle, prefix = "") {
         for await (const [name, entry] of handle.entries()) {
@@ -785,7 +828,13 @@ function wireEvents() {
       $("pill-model").className = "status-pill ok";
       updateVramMeter();
     } catch (err) {
-      $("auto-detect-note").textContent = err.message;
+      if (err?.name !== "AbortError") {
+        $("pill-model").textContent = "Model: error";
+        $("pill-model").className = "status-pill err";
+        $("auto-detect-note").textContent = err?.message || String(err);
+      }
+    } finally {
+      setLoading(false);
     }
   });
 
@@ -933,9 +982,13 @@ function wireEvents() {
     $("lever-seed").value = Math.floor(Math.random() * 1_000_000);
   });
 
-  $("ple-toggle").addEventListener("change", async (ev) => {
+  $("precision-select").addEventListener("change", (ev) => {
+    applyPrecision(ev.target.value);
+    updateVramMeter();
+  });
+  $("ple-toggle").addEventListener("change", (ev) => {
     state.pleMode = ev.target.value;
-    await bridge.setPleMode(state.pleMode);
+    if (bridge.modelLoaded) $("auto-detect-note").textContent = "Load the model again to apply memory placement.";
     updateVramMeter();
   });
 

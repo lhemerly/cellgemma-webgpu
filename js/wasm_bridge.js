@@ -105,7 +105,18 @@ export class WasmBridge {
     }
   }
 
+  async prepareModelLoad() {
+    // Drop the old model before allocating the new one, not after both coexist.
+    if (!this.modelLoaded) return;
+    this.engine?.free();
+    this.engine = null;
+    this.modelLoaded = false;
+    this.loadedDatasets = [];
+    const result = await this.init();
+    if (!result.wasmAvailable) throw new Error(result.wasmError || "WebGPU reset failed");
+  }
   async loadFromUrl(manifestUrl, options = {}) {
+    await this.prepareModelLoad();
     if (!this.engine) {
       throw new Error(
         `Wasm engine not initialized (${this.wasmError || "web/pkg/cellgemma_wasm.js not built yet"}).`
@@ -118,6 +129,7 @@ export class WasmBridge {
   }
 
   async loadFromFiles(files, options = {}) {
+    await this.prepareModelLoad();
     if (!this.engine) {
       throw new Error(
         `Wasm engine not initialized (${this.wasmError || "web/pkg/cellgemma_wasm.js not built yet"}).`
@@ -210,7 +222,7 @@ export class WasmBridge {
   async generate(requestOrPrompt, config, callbacks) {
     if (!this.engine || !this.modelLoaded) {
       throw new Error(
-        "Model weights are not loaded in WebGPU yet. Load /models/cellgemma-e4b-q4/manifest.json or pick a local quantized model folder."
+        "Model weights are not loaded in WebGPU yet. Open Model & GPU Setup and load a checkpoint."
       );
     }
     return await this.engine.generate(requestOrPrompt, config, callbacks);

@@ -1,0 +1,8 @@
+.agent-main { max-width: 740px; padding: 24px 18px 36px; margin: auto; }
+.agent-main > * { margin-bottom: 14px; }
+.agent-main h2 { margin-bottom: 8px; }
+.agent-main p { line-height: 1.5; }
+.agent-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; margin-block: 12px; }
+.agent-row input { display: block; max-width: 100%; }
+.agent-main dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; }
+#agent-result { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 12px; max-height: 320px; overflow: auto; }

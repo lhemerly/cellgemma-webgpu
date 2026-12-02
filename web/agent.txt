@@ -1,0 +1,20 @@
+CellGemma WebGPU — agent interface v1
+
+This is an inference engine, not a hosted chat agent or a treatment tool.
+V1 supports an approved built-in runtime smoke fixture only. It does not
+accept arbitrary prompts, patient data, scripts, or remote execution.
+
+Browser UI: ./agent.html
+Input contract: ./agent/run.schema.json
+Output contract: ./agent/result.schema.json
+Example input: ./agent/example.run.json
+
+Give the user a run.json conforming to the input contract. They open it
+in the browser UI, choose a matching checkpoint, review the plan, and
+click Run. They can export result.json. Importing a file does not load
+weights, execute inference, or transmit the file.
+
+Local MCP: https://github.com/lhemerly/cellgemma-webgpu/blob/main/docs/AGENT.md
+Tools: list_examples, prepare_run, start_run, get_run, cancel_run.
+The MCP adapter runs the native CLI on the user's machine using installed
+checkpoints; it does not drive a browser tab or expose an HTTP service.

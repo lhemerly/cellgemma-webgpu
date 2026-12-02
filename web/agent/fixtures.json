@@ -1,0 +1,1 @@
+{"runtime-smoke-v1":{"title":"Runtime smoke test","description":"Fixed short input for measuring runtime behavior only; not a biological benchmark.","prompt":"<bos><|turn>user\nSource: ACTB GAPDH\nTarget:<turn|>\n<|turn>model\n"}}

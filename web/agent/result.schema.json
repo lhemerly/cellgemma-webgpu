@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version","run","backend","status","metrics","text"],
+  "properties": {
+    "version": {"const":1},
+    "run": {"$ref":"run.schema.json"},
+    "backend": {"enum":["webgpu","native"]},
+    "status": {"enum":["completed","cancelled"]},
+    "text": {"type":"string"},
+    "metrics": {
+      "type":"object",
+      "additionalProperties":false,
+      "required":["inputTokens","outputTokens","prefillTokensPerSecond","decodeTokensPerSecond","engineGpuBytes"],
+      "properties": {
+        "inputTokens":{"type":"integer","minimum":0},
+        "outputTokens":{"type":"integer","minimum":0},
+        "prefillTokensPerSecond":{"type":"number","minimum":0},
+        "decodeTokensPerSecond":{"type":"number","minimum":0},
+        "engineGpuBytes":{"type":"integer","minimum":0}
+      }
+    }
+  }
+}

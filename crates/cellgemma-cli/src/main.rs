@@ -1,10 +1,13 @@
+use cellgemma_cli::AgentRun;
 use cellgemma_core::decoder::ExpressionDecoder;
 use cellgemma_core::deg::parse_degs;
 use cellgemma_core::manifest::Q4Manifest;
-use cellgemma_core::prompt::{build_prompt, ExperimentRequest, GeneExpr, GeneListInput, Perturbation};
+use cellgemma_core::prompt::{
+    build_prompt, ExperimentRequest, GeneExpr, GeneListInput, Perturbation,
+};
 use cellgemma_core::sampler::{sample_token, SamplerConfig, SplitMix64};
 use cellgemma_core::tokenizer::CellGemmaTokenizer;
-use cellgemma_wgpu::model::{MAX_PREFILL_CHUNK};
+use cellgemma_wgpu::model::MAX_PREFILL_CHUNK;
 use cellgemma_wgpu::{Gemma4WeightsBuilder, GpuContext, PleMode};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -36,6 +39,7 @@ struct CliArgs {
     ple_mode: PleMode,
     max_kv: usize,
     prompt_limit: Option<usize>,
+    agent_run: Option<AgentRun>,
 }
 
 fn parse_args() -> CliArgs {
@@ -52,6 +56,7 @@ fn parse_args() -> CliArgs {
         ple_mode: PleMode::Gpu,
         max_kv: 16384,
         prompt_limit: None,
+        agent_run: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -67,12 +72,33 @@ fn parse_args() -> CliArgs {
             "--temperature" => args.temperature = val.parse().unwrap_or(0.7),
             "--seed" => args.seed = val.parse().unwrap_or(42),
             "--ple-mode" => {
-                args.ple_mode = if val == "cpu" { PleMode::Cpu } else { PleMode::Gpu };
+                args.ple_mode = if val == "cpu" {
+                    PleMode::Cpu
+                } else {
+                    PleMode::Gpu
+                };
             }
             "--max-kv" => args.max_kv = val.parse().unwrap_or(16384),
             "--prompt-limit" => args.prompt_limit = val.parse().ok(),
+            "--agent-run-json" => {
+                let run =
+                    AgentRun::from_json(serde_json::from_str(&val).expect("valid agent JSON"))
+                        .expect("supported agent run");
+                args.agent_run = Some(run);
+            }
             _ => {}
         }
+    }
+    if let Some(plan) = &args.agent_run {
+        args.ple_mode = if plan.placement() == "gpu" {
+            PleMode::Gpu
+        } else {
+            PleMode::Cpu
+        };
+        args.seed = u64::from(plan.seed);
+        args.max_tokens = usize::from(plan.max_new_tokens);
+        args.temperature = 0.0;
+        args.prompt_limit = None;
     }
     args
 }
@@ -95,6 +121,11 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let manifest_bytes = std::fs::read(args.model_dir.join("manifest.json"))?;
     let manifest: Q4Manifest = serde_json::from_slice(&manifest_bytes)?;
+    if let Some(plan) = &args.agent_run {
+        if manifest.format != format!("cellgemma-{}-v1", plan.precision) {
+            return Err("checkpoint does not match plan precision".into());
+        }
+    }
     println!(
         "Loaded manifest: {} ({} shards, {} tensors)",
         manifest.model_id,
@@ -136,50 +167,63 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         vram.budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
     );
 
-    // Load Stage 2 decoder + controls_sample.json
-    let dec_dir = args.model_dir.join(&manifest.assets.decoders_dir).join(&args.dataset);
-    let decoder = ExpressionDecoder::from_bytes(
-        &args.dataset,
-        &std::fs::read(dec_dir.join("config.json"))?,
-        &std::fs::read(dec_dir.join("model.safetensors"))?,
-        &std::fs::read(dec_dir.join("mean_delta_global.json"))?,
-    )?;
+    let (full_prompt, decoder_context) = if let Some(plan) = &args.agent_run {
+        (plan.prompt(), None)
+    } else {
+        // Load Stage 2 decoder + controls_sample.json
+        let dec_dir = args
+            .model_dir
+            .join(&manifest.assets.decoders_dir)
+            .join(&args.dataset);
+        let decoder = ExpressionDecoder::from_bytes(
+            &args.dataset,
+            &std::fs::read(dec_dir.join("config.json"))?,
+            &std::fs::read(dec_dir.join("model.safetensors"))?,
+            &std::fs::read(dec_dir.join("mean_delta_global.json"))?,
+        )?;
 
-    let controls_bytes = std::fs::read(args.model_dir.join(&manifest.assets.controls_sample))?;
-    let controls_all: HashMap<String, ControlDataset> = serde_json::from_slice(&controls_bytes)?;
-    let ds = controls_all
-        .get(&args.dataset)
-        .ok_or_else(|| format!("Dataset {} not in controls_sample.json", args.dataset))?;
-    let cell = &ds.cells[args.cell_idx];
+        let controls_bytes = std::fs::read(args.model_dir.join(&manifest.assets.controls_sample))?;
+        let controls_all: HashMap<String, ControlDataset> =
+            serde_json::from_slice(&controls_bytes)?;
+        let ds = controls_all
+            .get(&args.dataset)
+            .ok_or_else(|| format!("Dataset {} not in controls_sample.json", args.dataset))?;
+        let cell = &ds.cells[args.cell_idx];
 
-    let mut ctrl_map = HashMap::new();
-    let mut source_exprs = Vec::with_capacity(ds.genes.len());
-    let mut mean_global_exprs = Vec::with_capacity(ds.genes.len());
-    for (g, &val) in ds.genes.iter().zip(cell.expression.iter()) {
-        let upper = g.to_uppercase();
-        ctrl_map.insert(upper.clone(), val);
-        source_exprs.push(GeneExpr {
-            gene: upper.clone(),
-            expr: val,
-        });
-        let md = decoder.mean_delta_global.get(&upper).copied().unwrap_or(0.0);
-        mean_global_exprs.push(GeneExpr {
-            gene: upper,
-            expr: (val + md).max(0.0),
-        });
-    }
+        let mut ctrl_map = HashMap::new();
+        let mut source_exprs = Vec::with_capacity(ds.genes.len());
+        let mut mean_global_exprs = Vec::with_capacity(ds.genes.len());
+        for (g, &val) in ds.genes.iter().zip(cell.expression.iter()) {
+            let upper = g.to_uppercase();
+            ctrl_map.insert(upper.clone(), val);
+            source_exprs.push(GeneExpr {
+                gene: upper.clone(),
+                expr: val,
+            });
+            let md = decoder
+                .mean_delta_global
+                .get(&upper)
+                .copied()
+                .unwrap_or(0.0);
+            mean_global_exprs.push(GeneExpr {
+                gene: upper,
+                expr: (val + md).max(0.0),
+            });
+        }
 
-    let req = ExperimentRequest {
-        perturbations: vec![Perturbation::SmallMolecule {
-            drug_name: args.drug.clone(),
-            smiles: args.smiles.clone(),
-            concentration: args.conc.clone(),
-        }],
-        source_genes: GeneListInput::Exprs(source_exprs),
-        mean_global_genes: GeneListInput::Exprs(mean_global_exprs),
-        raw_prompt: None,
+        let req = ExperimentRequest {
+            perturbations: vec![Perturbation::SmallMolecule {
+                drug_name: args.drug.clone(),
+                smiles: args.smiles.clone(),
+                concentration: args.conc.clone(),
+            }],
+            source_genes: GeneListInput::Exprs(source_exprs),
+            mean_global_genes: GeneListInput::Exprs(mean_global_exprs),
+            raw_prompt: None,
+        };
+        let (full_prompt, _body) = build_prompt(&req, None);
+        (full_prompt, Some((decoder, ctrl_map)))
     };
-    let (full_prompt, _body) = build_prompt(&req, None);
     let mut prompt_ids = tokenizer.encode(&full_prompt);
     if let Some(lim) = args.prompt_limit {
         prompt_ids.truncate(lim.max(1));
@@ -202,7 +246,11 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             last_logits = logits;
         }
         if pos == 0 || end == prompt_ids.len() || (end / MAX_PREFILL_CHUNK) % 16 == 0 {
-            eprintln!("  prefill {end}/{} ({:.1} ms/chunk)", prompt_ids.len(), t_c.elapsed().as_secs_f64() * 1000.0);
+            eprintln!(
+                "  prefill {end}/{} ({:.1} ms/chunk)",
+                prompt_ids.len(),
+                t_c.elapsed().as_secs_f64() * 1000.0
+            );
         }
         pos = end;
     }
@@ -251,6 +299,18 @@ async fn run(args: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let gen_text = tokenizer.decode(&generated_ids, true);
+    if let Some(plan) = &args.agent_run {
+        let result = serde_json::json!({
+            "version":1, "run":plan, "backend":"native", "status":"completed", "text":gen_text,
+            "metrics":{"inputTokens":prompt_ids.len(), "outputTokens":generated_ids.len(),
+                "prefillTokensPerSecond":prompt_ids.len() as f64/prefill_s.max(1e-6),
+                "decodeTokensPerSecond":generated_ids.len() as f64/decode_s.max(1e-6),
+                "engineGpuBytes":model.vram_stats().total_allocated_bytes}
+        });
+        println!("CELLGEMMA_AGENT_RESULT {result}");
+        return Ok(());
+    }
+    let (decoder, ctrl_map) = decoder_context.expect("ordinary run has a decoder");
     let parsed = parse_degs(&gen_text);
     println!(
         "Parsed DEGs: {} up, {} down",

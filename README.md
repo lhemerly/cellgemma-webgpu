@@ -84,19 +84,6 @@ Pass `--ple-mode cpu` to offload Per-Layer Embeddings to host RAM (`2.74 GiB` VR
 wasm-pack build crates/cellgemma-wasm --target web --out-dir ../../web/pkg
 ```
 
-### 5. Publish Quantized Model to HuggingFace Hub
-
-`scripts/publish_hf.py` uses Python 3 stdlib only (no `pip` dependencies) and reads `HF_TOKEN` or `~/.cache/huggingface/token`:
-
-```bash
-# Dry run to inspect files and upload plan
-python3 scripts/publish_hf.py --repo-id <user>/cellgemma-e4b-q4-webgpu --dry-run
-
-# Upload to HuggingFace Hub
-export HF_TOKEN=hf_...
-python3 scripts/publish_hf.py --repo-id <user>/cellgemma-e4b-q4-webgpu
-```
-
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

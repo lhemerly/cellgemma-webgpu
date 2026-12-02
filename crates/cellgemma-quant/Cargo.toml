@@ -1,0 +1,14 @@
+[package]
+name = "cellgemma-quant"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone BF16 safetensors to Q4_0 (<=128 MiB sharded) quantizer for CellGemma"
+
+[workspace]
+
+[dependencies]
+half = "2.4"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"

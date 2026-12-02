@@ -1,0 +1,7 @@
+/models/
+/target/
+/crates/*/target/
+*.safetensors
+*.bin
+__pycache__/
+.DS_Store

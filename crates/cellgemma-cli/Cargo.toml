@@ -1,0 +1,12 @@
+[package]
+name = "cellgemma-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cellgemma-core = { path = "../cellgemma-core" }
+cellgemma-wgpu = { path = "../cellgemma-wgpu" }
+pollster = "0.4"
+serde.workspace = true
+serde_json.workspace = true

@@ -8,6 +8,8 @@ An independent browser port of [Google DeepMind's CellGemma E4B](https://hugging
 
 Public model files (about 4.2 GiB including ancillary assets): [Hugging Face](https://huggingface.co/lhemerly/cellgemma-e4b-q4-webgpu). Download into `models/cellgemma-e4b-q4/` to use the local server, or point the browser loader at the repository’s `manifest.json`.
 
+External agents can use the [portable run format and local MCP adapter](docs/AGENT.md).
+
 ## Inference engine architecture
 
 - **Runtime:** The browser app and native CLI share a Rust core for tokenization, prompt formatting, sampling, and parsing model output. The browser calls it through WebAssembly bindings.

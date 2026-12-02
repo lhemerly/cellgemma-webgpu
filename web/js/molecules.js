@@ -16,7 +16,7 @@ export const CURATED_MOLECULES = [
   {
     id: "panobinostat",
     name: "Panobinostat",
-    smiles: "Cc1[nH]c2ccccc2c1CCNc1ccc(/C=C/C(=O)NO)cc1",
+    smiles: "Cc1[nH]c2ccccc2c1CCNCc1ccc(/C=C/C(=O)NO)cc1",
     moa: "Potent pan-HDAC inhibitor",
     targetClass: "Epigenetics / HDAC",
     typicalDoseUm: 0.1,

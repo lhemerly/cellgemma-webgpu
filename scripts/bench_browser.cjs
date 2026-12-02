@@ -2,7 +2,7 @@
 const assert = require("node:assert/strict");
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const base = process.env.BENCH_URL || "http://127.0.0.1:18760";
-const precisions = ["q4", "q8"];
+const precisions = (process.env.BENCH_PRECISIONS || "q4,q8").split(",");
 const verbose = process.env.BENCH_VERBOSE === "1";
 async function main() {
   for (const precision of precisions) {
@@ -12,7 +12,7 @@ async function main() {
     });
     try {
       const page = await browser.newPage();
-      page.on("pageerror", e => console.error("pageerror:", e.message));
+      page.on("pageerror", e => console.error("pageerror:", e.stack || e.message));
       if (verbose) page.on("console", m => console.error(m.text()));
       await page.goto(base);
       await page.waitForFunction(() => document.querySelector("#pill-wasm")?.textContent === "Wasm: ready");

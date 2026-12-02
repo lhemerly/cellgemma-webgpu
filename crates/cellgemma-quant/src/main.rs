@@ -756,6 +756,22 @@ mod tests {
     }
 
     #[test]
+    fn test_q8_0_signed_layout_and_bf16_losslessness() {
+        let mut raw = Vec::new();
+        for i in -16..16 {
+            raw.extend_from_slice(&bf16::from_f32(i as f32).to_le_bytes());
+        }
+        let packed = pack_rows(&raw, "BF16", 1, 32, Precision::Q8).unwrap();
+        assert_eq!(packed.len(), 34);
+        assert_eq!(packed[2] as i8, -127);
+        let scale = f16::from_le_bytes([packed[0], packed[1]]).to_f32();
+        for (i, &byte) in packed[2..].iter().enumerate() {
+            assert!(((byte as i8 as f32) * scale - (i as f32 - 16.0)).abs() < 0.07);
+        }
+        assert_eq!(pack_rows(&raw, "BF16", 1, 32, Precision::Bf16).unwrap(), raw);
+    }
+
+    #[test]
     fn test_q4_0_rejects_nan() {
         let mut raw = vec![0u8; 64];
         let nan_bytes = bf16::NAN.to_le_bytes();

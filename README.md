@@ -15,7 +15,7 @@ Public model files (about 4.2 GiB including ancillary assets): [Hugging Face](ht
 - **Memory placement:** Model weights load in shards. Per-layer embeddings can stay on the GPU or be offloaded to host RAM to reduce GPU memory use.
 - **Output:** The engine returns ranked gene-expression changes. Where a matching reference and decoder are available, a dataset-specific expression decoder reconstructs continuous estimates.
 
-The engine reads the `cellgemma-q4-v1` checkpoint format. Model and weight-file internals are documented separately in the [model spec](docs/MODEL_SPEC.md) and [checkpoint format](docs/Q4_FORMAT.md).
+The engine supports Q4, Q8, and the original BF16 weights. See [checkpoint choices, setup, and benchmarks](docs/PRECISION.md), or the separate [model spec](docs/MODEL_SPEC.md).
 
 ### Repository Layout
 

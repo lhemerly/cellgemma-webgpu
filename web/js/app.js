@@ -506,7 +506,7 @@ async function runSingleExperiment(customLabel = null, customRequest = null) {
   if (state.loadingModel || state.isRunning) return;
   if (!bridge.modelLoaded) {
     $("run-status-line").textContent =
-      "Model not loaded yet — load /models/cellgemma-e4b-q4/manifest.json or pick a local folder above.";
+      "Model not loaded yet. Choose a checkpoint in Model & GPU Setup.";
     $("run-status-line").style.color = "var(--warn)";
     return;
   }

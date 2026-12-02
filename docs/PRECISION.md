@@ -37,6 +37,13 @@ Median of three alternating native RADV/Vulkan runs, each with CPU offload, 64 p
 | Q4 | 2.74 GiB | 18.70 tok/s | 25.13 tok/s |
 | Q8 | 4.92 GiB | 16.48 tok/s | 17.55 tok/s |
 
+Median of three in-browser runs per mode with the same 86-token smoke prompt, 16 decode tokens, greedy sampling and CPU offload. Both used the same Chromium build on Linux with the WebGPU Vulkan backend enabled. The first run was included.
+
+| Browser, 8 GiB RX 6600 XT | Engine GPU allocation | Prefill | Decode |
+| --- | ---: | ---: | ---: |
+| Q4 | 2.74 GiB | 21.09 tok/s | 19.74 tok/s |
+| Q8 | 4.92 GiB | 20.56 tok/s | 14.83 tok/s |
+
 Reproduce with the `cellgemma-cli` flags `--ple-mode cpu --prompt-limit 64 --max-tokens 16 --temperature 0 --seed 42`, using each `--model-dir` in turn. Reproduce browser measurements with `node scripts/bench_browser.cjs` (Playwright, a WebGPU-capable Chromium browser, and the local server on port 18760; see the script for environment options).
 
-On a sample of 307,200 original weights spanning six real matrices, Q4's relative RMSE against the original BF16 was 10.02%; Q8's was 0.55%; repackaged BF16 matched exactly. Reproduce with `python3 scripts/bench_weight_fidelity.py` and NumPy. This measures **weight reconstruction**, not agreement on predicted gene rankings. A full BF16 run was not benchmarked on the RX 6600 XT.
+On a sample of 307,200 original weights spanning six real matrices, Q4's relative RMSE against the original BF16 was 10.02%; Q8's was 0.55%; repackaged BF16 matched exactly. Reproduce with `python3 scripts/bench_weight_fidelity.py` and NumPy. This measures **weight reconstruction**, not agreement on predicted gene rankings. The Chromium UI loaded and ran a two-layer BF16 engineering fixture on this GPU. The full BF16 checkpoint was packaged and verified, but full-model BF16 inference was not benchmarked on the RX 6600 XT.

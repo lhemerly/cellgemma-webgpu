@@ -151,6 +151,9 @@ pub struct CellGemmaEngine {
 #[wasm_bindgen]
 impl CellGemmaEngine {
     pub async fn create(options: Option<JsValue>) -> Result<CellGemmaEngine, JsValue> {
+        std::panic::set_hook(Box::new(|info| {
+            web_sys::console::error_1(&JsValue::from_str(&info.to_string()));
+        }));
         let opts: CreateOptions = match options {
             Some(v) if !v.is_undefined() && !v.is_null() => {
                 serde_wasm_bindgen::from_value(v).unwrap_or_default()
@@ -228,7 +231,7 @@ impl CellGemmaEngine {
             .map_err(|e| JsValue::from_str(&format!("manifest.json parse error: {e}")))?;
 
         let ctx = self.inner.borrow().ctx.clone();
-        let mut builder = Gemma4WeightsBuilder::new(ctx, manifest.clone(), ple_mode);
+        let mut builder = Gemma4WeightsBuilder::new(ctx.clone(), manifest.clone(), ple_mode);
 
         let tok_url = join_url(&base_url, &manifest.assets.tokenizer);
         let tok_bytes = fetch_bytes(&tok_url).await?;
@@ -264,9 +267,15 @@ impl CellGemmaEngine {
         for (idx, shard) in manifest.shards.iter().enumerate() {
             let shard_url = join_url(&base_url, &shard.file);
             let shard_bytes = fetch_bytes(&shard_url).await?;
-            builder
-                .ingest_shard(&shard.file, &shard_bytes)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let applied = builder.ingest_shard(&shard.file, &shard_bytes);
+            let oom = ctx.device.pop_error_scope().await;
+            let validation = ctx.device.pop_error_scope().await;
+            if let Some(error) = oom.or(validation) {
+                return Err(JsValue::from_str(&format!("GPU could not load {}: {error}", shard.file)));
+            }
+            applied.map_err(|e| JsValue::from_str(&e.to_string()))?;
             bytes_loaded += shard.bytes;
             emit_progress(
                 &on_progress,
@@ -360,7 +369,7 @@ impl CellGemmaEngine {
         }
 
         let ctx = self.inner.borrow().ctx.clone();
-        let mut builder = Gemma4WeightsBuilder::new(ctx, manifest.clone(), ple_mode);
+        let mut builder = Gemma4WeightsBuilder::new(ctx.clone(), manifest.clone(), ple_mode);
         let total_shards = manifest.shards.len();
         let mut bytes_loaded = 0u64;
         let bytes_total = manifest.total_bytes;
@@ -369,9 +378,15 @@ impl CellGemmaEngine {
             let f = find_file(&file_map, &shard.file)
                 .ok_or_else(|| JsValue::from_str(&format!("Missing shard {}", shard.file)))?;
             let shard_bytes = read_file_bytes(f).await?;
-            builder
-                .ingest_shard(&shard.file, &shard_bytes)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?;
+            ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let applied = builder.ingest_shard(&shard.file, &shard_bytes);
+            let oom = ctx.device.pop_error_scope().await;
+            let validation = ctx.device.pop_error_scope().await;
+            if let Some(error) = oom.or(validation) {
+                return Err(JsValue::from_str(&format!("GPU could not load {}: {error}", shard.file)));
+            }
+            applied.map_err(|e| JsValue::from_str(&e.to_string()))?;
             bytes_loaded += shard.bytes;
             emit_progress(
                 &on_progress,

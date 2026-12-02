@@ -10,6 +10,16 @@ The same Rust/WebGPU engine runs three weight formats. Q4 is the smallest downlo
 
 The downloads include about 0.14 GiB of tokenizer and reference assets beyond the weights. Browser-reported engine allocations do not include all driver or system memory. Inference itself runs on the selected device.
 
+## Use the public Q4 release
+
+Open the [browser demo](https://lhemerly.github.io/cellgemma-webgpu/) and select **Download and load model**. If the in-browser download is slow, you can download the same checkpoint separately with the Hugging Face CLI, without a write token:
+
+```bash
+hf download lhemerly/cellgemma-e4b-q4-webgpu --local-dir ./cellgemma-q4
+```
+
+In the demo, choose **Pick Local Model Folder** and select `cellgemma-q4`. The files stay on your device.
+
 ## Prepare local weights
 
 From the repository root, fetch the original checkpoint once, then package whichever options you want:

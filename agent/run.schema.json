@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "example", "precision", "seed", "maxNewTokens"],
+  "properties": {
+    "version": {"const": 1},
+    "example": {"const": "runtime-smoke-v1"},
+    "precision": {"enum": ["q4", "q8", "bf16"]},
+    "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+    "maxNewTokens": {"type": "integer", "minimum": 1, "maximum": 64}
+  }
+}

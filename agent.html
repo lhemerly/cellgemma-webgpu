@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'">
+<title>Run a portable experiment · CellGemma WebGPU</title>
+<link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./agent/agent.css">
+<link rel="alternate" href="./agent.txt" type="text/plain" title="Agent interface v1">
+<script type="module" src="./agent/app.js"></script>
+</head>
+<body>
+<main class="agent-main">
+  <a href="./">← CellGemma WebGPU</a>
+  <h1>Run a portable experiment</h1>
+  <p>Open a plan from an external agent, review it, and run it on this device. There is no agent running in the page.</p>
+  <p><a href="./agent.txt">Agent guide</a> · <a href="./agent/run.schema.json">Run schema</a> · <a href="./agent/result.schema.json">Result schema</a></p>
+  <section class="card">
+    <h2>1. Open a run plan</h2>
+    <div class="agent-row">
+      <label for="agent-plan">Select run JSON
+        <input id="agent-plan" type="file" accept="application/json,.json">
+      </label>
+      <button class="btn btn-secondary" id="agent-example">Use example</button>
+    </div>
+    <p id="agent-plan-status" role="status">No plan open. Opening a plan never executes it.</p>
+    <dl id="agent-review"></dl>
+  </section>
+  <section class="card">
+    <h2>2. Load the matching checkpoint</h2>
+    <p>The runtime test uses CPU offload for Q4 and Q8. Original BF16 uses GPU placement.</p>
+    <div class="agent-row">
+      <label for="agent-weights">Pick local model folder
+        <input id="agent-weights" type="file" webkitdirectory multiple disabled>
+      </label>
+      <button class="btn btn-secondary" id="agent-hosted" disabled>Load hosted Q4</button>
+    </div>
+    <p id="agent-model-status" role="status">Open a plan first.</p>
+  </section>
+  <section class="card">
+    <h2>3. Run and export</h2>
+    <div class="agent-row">
+      <button class="btn btn-primary" id="agent-run" disabled>Run</button>
+      <button class="btn btn-secondary" id="agent-cancel" disabled>Cancel run</button>
+      <button class="btn btn-secondary" id="agent-export" disabled>Export result.json</button>
+    </div>
+    <p id="agent-status" role="status">Runtime smoke test only. Not a biological benchmark or a tool for medical decisions.</p>
+    <pre id="agent-result" hidden></pre>
+  </section>
+</main>
+</body>
+</html>

@@ -1,6 +1,6 @@
-# CellGemma WebGPU (`cellgemma-e4b-q4`)
+# CellGemma WebGPU
 
-Pure-Rust + WGSL WebGPU & Vulkan inference engine and interactive SMILES Perturbation Lab for **CellGemma E4B** (`google/cellgemma-e4b`), quantized to **Q4_0** (`4.052 GiB` across 36 WebGPU-safe `<= 128 MiB` shards) to run inside an **8 GB VRAM** budget.
+A Rust and WGSL inference engine for **CellGemma E4B**. Run it in the browser with WebAssembly and WebGPU, or from the native CLI. The browser demo runs inference on your device.
 
 ## Research preview
 
@@ -8,15 +8,14 @@ An independent browser port of [Google DeepMind's CellGemma E4B](https://hugging
 
 Public model files (about 4.2 GiB including ancillary assets): [Hugging Face](https://huggingface.co/lhemerly/cellgemma-e4b-q4-webgpu). Download into `models/cellgemma-e4b-q4/` to use the local server, or point the browser loader at the repository’s `manifest.json`.
 
-## Architecture
+## Inference engine architecture
 
-- **Base Model**: `Gemma4ForCausalLM` (`gemma4_text`), `vocab_size = 282240` (Gemma 4 vocabulary + ~20K HGNC gene symbols), `hidden_size = 2560`, `intermediate_size = 10240` (`gelu_pytorch_tanh`), `42` transformer layers:
-  - `35` sliding-window attention layers (`window = 512`, `head_dim = 256`) + `7` full-attention layers (`05, 11, 17, 23, 29, 35, 41`, `head_dim = 512`).
-  - `8` query heads / `2` KV heads (4:1 GQA), `18` KV-shared layers (`24..41` reusing KV from layers `22` & `23`).
-  - **Per-Layer Embeddings (PLE)** (`hidden_size_per_layer_input = 256`, `1.590 GiB` Q4_0), supporting **GPU** placement or **CPU** offloading (`--ple-mode cpu`) to trade ~`1.59 GiB` of VRAM for minimal host-to-GPU per-token transfer.
-  - Default + proportional RoPE, `final_logit_softcapping = 30.0`, tied word embeddings.
-- **Quantization (`cellgemma-q4-v1`)**: Symmetric 4-bit `Q4_0` (block size 32, `f16` scale + 16 packed nibbles = 18 bytes/block) with 256-byte tensor alignment and `<= 128 MiB` binary shards (`36` shards, `709` tensors, `4,350,358,804` bytes / `4.052 GiB`).
-- **Stage 2 `ExpressionDecoder`**: Residual `+GENE`/`-GENE` DEG token generation decoded into continuous log-fold changes (LFCs) across 13 single-cell perturbation datasets (`dong`, `emeraldbay`, `hepg2`, `jurkat`, `k562`, `l1000`, `norman`, `parse`, `rpe1`, `sciplex`, `tahoe`, `tisch`, `vcc`).
+- **Runtime:** The browser app and native CLI share a Rust core for tokenization, prompt formatting, sampling, and parsing model output. The browser calls it through WebAssembly bindings.
+- **GPU execution:** The `wgpu` backend uses WGSL kernels for matrix operations, attention, and normalization, and reuses key/value caches across the layers that share them.
+- **Memory placement:** Model weights load in shards. Per-layer embeddings can stay on the GPU or be offloaded to host RAM to reduce GPU memory use.
+- **Output:** The engine returns ranked gene-expression changes. Where a matching reference and decoder are available, a dataset-specific expression decoder reconstructs continuous estimates.
+
+The engine reads the `cellgemma-q4-v1` checkpoint format. Model and weight-file internals are documented separately in the [model spec](docs/MODEL_SPEC.md) and [checkpoint format](docs/Q4_FORMAT.md).
 
 ### Repository Layout
 

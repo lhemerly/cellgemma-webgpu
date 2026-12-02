@@ -48,9 +48,25 @@ struct EmbedPart {
     num_rows: usize,
 }
 
+// In a browser keep the large packed tables outside the Wasm32 linear heap.
+#[cfg(not(target_arch = "wasm32"))]
+type CpuPleTable = Vec<u8>;
+#[cfg(target_arch = "wasm32")]
+type CpuPleTable = js_sys::Uint8Array;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn store_cpu_ple(bytes: &[u8]) -> CpuPleTable { bytes.to_vec() }
+
+#[cfg(target_arch = "wasm32")]
+fn store_cpu_ple(bytes: &[u8]) -> CpuPleTable {
+    let table = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
+    table.copy_from(bytes);
+    table
+}
+
 enum PleTableStorage {
-    Gpu(Vec<wgpu::Buffer>),
-    Cpu(Vec<Vec<u8>>),
+    Gpu(Vec<Vec<EmbedPart>>),
+    Cpu(Vec<CpuPleTable>),
 }
 
 struct LayerWeights {
@@ -144,7 +160,7 @@ pub struct Gemma4WeightsBuilder {
     manifest: Q4Manifest,
     ple_mode: PleMode,
     gpu_buffers: HashMap<String, wgpu::Buffer>,
-    cpu_ple: HashMap<usize, Vec<u8>>,
+    cpu_ple: HashMap<usize, CpuPleTable>,
     layer_scalars: HashMap<usize, f32>,
     weights_bytes: u64,
     ple_bytes: u64,
@@ -165,17 +181,27 @@ impl Gemma4WeightsBuilder {
     }
 
     pub fn ingest_shard(&mut self, shard_file: &str, shard_bytes: &[u8]) -> Result<()> {
+        let dtype = self.checked_dtype()?;
         for t in self.manifest.tensors.iter().filter(|t| t.shard == shard_file) {
-            let start = t.offset as usize;
-            let end = start + t.bytes as usize;
-            if end > shard_bytes.len() {
-                return Err(WgpuError::Readback(format!(
-                    "Tensor {} out of bounds in shard {}",
-                    t.name, shard_file
-                )));
+            let start = usize::try_from(t.offset).map_err(|_| WgpuError::Checkpoint(t.name.clone()))?;
+            let end = start.checked_add(usize::try_from(t.bytes).map_err(|_| WgpuError::Checkpoint(t.name.clone()))?)
+                .ok_or_else(|| WgpuError::Checkpoint(t.name.clone()))?;
+            let slice = shard_bytes.get(start..end).ok_or_else(|| WgpuError::Checkpoint(format!(
+                "tensor {} is out of bounds in shard {}", t.name, shard_file
+            )))?;
+            if t.shape.len() == 2 {
+                let [rows, cols] = [t.shape[0], t.shape[1]];
+                let expected = rows.checked_mul(cols / 32).and_then(|n| n.checked_mul(matrix_block_bytes(dtype)));
+                if t.dtype != dtype || rows == 0 || cols == 0 || cols % 32 != 0 || expected != Some(slice.len()) {
+                    return Err(WgpuError::Checkpoint(format!("matrix {} does not match its format and shape", t.name)));
+                }
+            } else if t.dtype != Dtype::F32 &&
+                !(t.dtype == Dtype::F16 && parse_layer_scalar_name(&t.name).is_some()) {
+                return Err(WgpuError::Checkpoint(format!("invalid scalar/vector type for {}", t.name)));
             }
-            let slice = &shard_bytes[start..end];
-
+            if t.bytes.next_multiple_of(4) > u64::from(self.ctx.device.limits().max_storage_buffer_binding_size) {
+                return Err(WgpuError::Checkpoint(format!("{} exceeds this device's buffer binding limit", t.name)));
+            }
             if let Some(layer_idx) = parse_ple_layer_name(&t.name) {
                 match self.ple_mode {
                     PleMode::Gpu => {
@@ -184,7 +210,10 @@ impl Gemma4WeightsBuilder {
                         self.gpu_buffers.insert(t.name.clone(), buf);
                     }
                     PleMode::Cpu => {
-                        self.cpu_ple.insert(layer_idx, slice.to_vec());
+                        if t.shape.as_slice() != [self.manifest.config.vocab_size, self.manifest.config.hidden_size_per_layer_input] {
+                            return Err(WgpuError::Checkpoint(format!("invalid CPU PLE table {}", t.name)));
+                        }
+                        self.cpu_ple.insert(layer_idx, store_cpu_ple(slice));
                     }
                 }
                 continue;
@@ -211,6 +240,15 @@ impl Gemma4WeightsBuilder {
         Ok(())
     }
 
+    fn checked_dtype(&self) -> Result<Dtype> {
+        let dtype = self.manifest.matrix_dtype().ok_or_else(|| WgpuError::Checkpoint(
+            format!("unsupported format {}", self.manifest.format)))?;
+        if dtype == Dtype::BF16 && matches!(self.ple_mode, PleMode::Cpu) {
+            return Err(WgpuError::Checkpoint("original BF16 requires GPU placement (use a GPU with sufficient memory)".into()));
+        }
+        Ok(dtype)
+    }
+
     pub fn vram_so_far(&self) -> VramStats {
         VramStats {
             weights_bytes: self.weights_bytes,
@@ -227,23 +265,11 @@ impl Gemma4WeightsBuilder {
         let cfg = self.manifest.config.clone();
         let device = &self.ctx.device;
 
-        let mut embed_parts = Vec::new();
-        for p in 0..4 {
-            let name = format!("model.embed_tokens.weight.part{p}");
-            let info = self
-                .manifest
-                .find_tensor(&name)
-                .ok_or_else(|| WgpuError::MissingTensor(name.clone()))?;
-            let buf = self
-                .gpu_buffers
-                .remove(&name)
-                .ok_or_else(|| WgpuError::MissingTensor(name.clone()))?;
-            embed_parts.push(EmbedPart {
-                buffer: buf,
-                row_offset: info.row_offset.unwrap_or(p * 70560),
-                num_rows: info.shape[0],
-            });
-        }
+        let dtype = self.checked_dtype()?;
+        let embed_parts = take_table_parts(
+            &self.manifest, &mut self.gpu_buffers, "model.embed_tokens.weight",
+            cfg.vocab_size, cfg.hidden_size,
+        )?;
 
         let take_buf = |map: &mut HashMap<String, wgpu::Buffer>, name: &str| -> Result<wgpu::Buffer> {
             map.remove(name)
@@ -261,7 +287,7 @@ impl Gemma4WeightsBuilder {
                 let mut bufs = Vec::with_capacity(cfg.num_hidden_layers);
                 for l in 0..cfg.num_hidden_layers {
                     let name = format!("model.layers.{l}.per_layer_embeddings.weight");
-                    bufs.push(take_buf(&mut self.gpu_buffers, &name)?);
+                    bufs.push(take_table_parts(&self.manifest, &mut self.gpu_buffers, &name, cfg.vocab_size, cfg.hidden_size_per_layer_input)?);
                 }
                 PleTableStorage::Gpu(bufs)
             }
@@ -402,11 +428,12 @@ impl Gemma4WeightsBuilder {
         let arena = UniformArena::new(device, 2048);
         scratch_bytes += 2048 * 256;
 
-        let pipelines = Pipelines::new(device);
+        let pipelines = Pipelines::for_weights(device, dtype);
 
         Ok(Gemma4GpuModel {
             ctx: self.ctx,
             cfg,
+            dtype,
             pipelines,
             embed_parts,
             per_layer_model_projection,
@@ -446,6 +473,7 @@ impl Gemma4WeightsBuilder {
 pub struct Gemma4GpuModel {
     pub ctx: Arc<GpuContext>,
     pub cfg: Gemma4Config,
+    dtype: Dtype,
     pipelines: Pipelines,
     embed_parts: Vec<EmbedPart>,
     per_layer_model_projection: wgpu::Buffer,
@@ -516,14 +544,24 @@ impl Gemma4GpuModel {
             let num_layers = self.cfg.num_hidden_layers;
             let mut ple_host = vec![0.0f32; seq_len * num_layers * ple_dim];
             let scale = (ple_dim as f32).sqrt();
-            let blocks_per_row = ple_dim / 32;
+            let row_bytes = ple_dim / 32 * matrix_block_bytes(self.dtype);
+            #[cfg(target_arch = "wasm32")]
+            let mut js_row = vec![0u8; row_bytes];
             for (t_idx, &tok) in tokens.iter().enumerate() {
                 let row = tok as usize;
                 for (l_idx, table) in cpu_tables.iter().enumerate() {
-                    let row_off = row * blocks_per_row * 18;
+                    let row_off = row * row_bytes;
                     let dst_off = (t_idx * num_layers + l_idx) * ple_dim;
-                    dequant_q4_row_scaled(
-                        &table[row_off..row_off + blocks_per_row * 18],
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let row_data = &table[row_off..row_off + row_bytes];
+                    #[cfg(target_arch = "wasm32")]
+                    let row_data = {
+                        table.subarray(row_off as u32, (row_off + row_bytes) as u32).copy_to(&mut js_row);
+                        &js_row
+                    };
+                    dequant_row_scaled(
+                        self.dtype,
+                        row_data,
                         &mut ple_host[dst_off..dst_off + ple_dim],
                         scale,
                     );
@@ -604,12 +642,13 @@ impl Gemma4GpuModel {
         // 2. PLE token lookup (if GPU mode) + PLE projection + combination
         if let PleTableStorage::Gpu(ref gpu_tables) = self.ple_tables {
             let scale = (self.cfg.hidden_size_per_layer_input as f32).sqrt();
-            for (l_idx, table_buf) in gpu_tables.iter().enumerate() {
+            for (l_idx, parts) in gpu_tables.iter().enumerate() {
+                for part in parts {
                 let off = pe.arena.push(&EmbedParams {
                     seq_len: m_u32,
                     dim: ple_dim,
-                    row_offset: 0,
-                    num_rows: self.cfg.vocab_size as u32,
+                    row_offset: part.row_offset as u32,
+                    num_rows: part.num_rows as u32,
                     scale,
                     out_stride: ple_total,
                     out_offset: (l_idx as u32) * ple_dim,
@@ -633,7 +672,7 @@ impl Gemma4GpuModel {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: table_buf.as_entire_binding(),
+                            resource: part.buffer.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
@@ -644,6 +683,7 @@ impl Gemma4GpuModel {
                 pass.set_pipeline(&self.pipelines.embed_q4);
                 pass.set_bind_group(0, &bg, &[off]);
                 pass.dispatch_workgroups(ple_dim / 32, m_u32, 1);
+                }
             }
         }
 
@@ -1474,12 +1514,48 @@ fn parse_layer_scalar_name(name: &str) -> Option<usize> {
     idx_str.parse().ok()
 }
 
-fn dequant_q4_row_scaled(src: &[u8], dst: &mut [f32], scale: f32) {
-    let num_blocks = dst.len() / 32;
-    for b in 0..num_blocks {
-        let blk = &src[b * 18..(b + 1) * 18];
+fn matrix_block_bytes(dtype: Dtype) -> usize {
+    match dtype {
+        Dtype::Q4_0 => 18,
+        Dtype::Q8_0 => 34,
+        Dtype::BF16 => 64,
+        _ => unreachable!("not a matrix format"),
+    }
+}
+
+fn take_table_parts(
+    manifest: &Q4Manifest, buffers: &mut HashMap<String, wgpu::Buffer>, name: &str, rows: usize, cols: usize,
+) -> Result<Vec<EmbedPart>> {
+    let prefix = format!("{name}.part");
+    let mut infos: Vec<_> = manifest.tensors.iter().filter(|t| t.name == name || t.name.starts_with(&prefix)).collect();
+    infos.sort_by_key(|t| t.row_offset.unwrap_or(0));
+    let mut parts = Vec::with_capacity(infos.len());
+    let mut offset = 0usize;
+    for info in infos {
+        if info.shape.len() != 2 || info.shape[1] != cols || info.row_offset.unwrap_or(0) != offset
+            || info.shape[0] > rows - offset {
+            return Err(WgpuError::Checkpoint(format!("invalid table partition {}", info.name)));
+        }
+        let buffer = buffers.remove(&info.name).ok_or_else(|| WgpuError::MissingTensor(info.name.clone()))?;
+        parts.push(EmbedPart { buffer, row_offset: offset, num_rows: info.shape[0] });
+        offset += info.shape[0];
+    }
+    if offset != rows || parts.is_empty() {
+        return Err(WgpuError::Checkpoint(format!("incomplete table {name}")));
+    }
+    Ok(parts)
+}
+
+fn dequant_row_scaled(dtype: Dtype, src: &[u8], dst: &mut [f32], scale: f32) {
+    let block_bytes = matrix_block_bytes(dtype);
+    for (blk, out_blk) in src.chunks_exact(block_bytes).zip(dst.chunks_exact_mut(32)) {
         let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32() * scale;
-        let out_blk = &mut dst[b * 32..(b + 1) * 32];
+        if dtype == Dtype::Q8_0 {
+            for (out, &q) in out_blk.iter_mut().zip(&blk[2..]) {
+                *out = f32::from(q as i8) * d;
+            }
+            continue;
+        }
         for j in 0..16 {
             let byte = blk[2 + j];
             let q0 = ((byte & 0x0F) as i32) - 8;

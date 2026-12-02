@@ -1,3 +1,4 @@
+use cellgemma_core::manifest::Dtype;
 use bytemuck::{Pod, Zeroable};
 
 #[repr(C)]
@@ -200,13 +201,26 @@ pub struct Pipelines {
 
 impl Pipelines {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::for_weights(device, Dtype::Q4_0)
+    }
+
+    pub fn for_weights(device: &wgpu::Device, dtype: Dtype) -> Self {
+        let (mode, block_bytes) = match dtype {
+            Dtype::Q4_0 => (0, 18),
+            Dtype::Q8_0 => (1, 34),
+            Dtype::BF16 => (2, 64),
+            _ => unreachable!("not a matrix format"),
+        };
+        let specialize = |body: &str| format!(
+            "const WEIGHT_MODE: u32 = {mode}u;\nconst WEIGHT_BLOCK_BYTES: u32 = {block_bytes}u;\n{body}"
+        );
         let sh_matmul = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("q4_matmul"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/q4_matmul.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(specialize(include_str!("shaders/q4_matmul.wgsl")).into()),
         });
         let sh_embed = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("q4_embed"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/q4_embed.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(specialize(include_str!("shaders/q4_embed.wgsl")).into()),
         });
         let sh_rmsnorm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rmsnorm"),

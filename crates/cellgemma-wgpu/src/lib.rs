@@ -18,6 +18,9 @@ pub enum WgpuError {
     #[error("Failed to request GPU device: {0}")]
     RequestDevice(#[from] wgpu::RequestDeviceError),
 
+    #[error("Invalid checkpoint: {0}")]
+    Checkpoint(String),
+
     #[error("Missing tensor in manifest or shards: {0}")]
     MissingTensor(String),
 

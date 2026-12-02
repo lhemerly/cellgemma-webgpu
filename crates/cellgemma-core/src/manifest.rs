@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 pub enum Dtype {
     #[serde(rename = "Q4_0")]
     Q4_0,
+    #[serde(rename = "Q8_0")]
+    Q8_0,
+    BF16,
     F32,
     F16,
 }
@@ -56,6 +59,15 @@ pub struct Q4Manifest {
 }
 
 impl Q4Manifest {
+    pub fn matrix_dtype(&self) -> Option<Dtype> {
+        match (self.format.as_str(), self.block_size) {
+            ("cellgemma-q4-v1", 32) => Some(Dtype::Q4_0),
+            ("cellgemma-q8-v1", 32) => Some(Dtype::Q8_0),
+            ("cellgemma-bf16-v1", 32) => Some(Dtype::BF16),
+            _ => None,
+        }
+    }
+
     pub fn find_tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }

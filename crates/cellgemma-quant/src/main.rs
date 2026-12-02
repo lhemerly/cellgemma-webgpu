@@ -8,7 +8,23 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 const QK4_0: usize = 32;
-const Q4_0_BLOCK_BYTES: usize = 18;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Precision { Q4, Q8, Bf16 }
+
+impl Precision {
+    fn block_bytes(self) -> usize {
+        match self { Self::Q4 => 18, Self::Q8 => 34, Self::Bf16 => 64 }
+    }
+    fn dtype(self) -> &'static str {
+        match self { Self::Q4 => "Q4_0", Self::Q8 => "Q8_0", Self::Bf16 => "BF16" }
+    }
+    fn format(self) -> &'static str {
+        match self { Self::Q4 => "cellgemma-q4-v1", Self::Q8 => "cellgemma-q8-v1", Self::Bf16 => "cellgemma-bf16-v1" }
+    }
+    fn parse(value: &str) -> Option<Self> {
+        match value { "q4" => Some(Self::Q4), "q8" => Some(Self::Q8), "bf16" => Some(Self::Bf16), _ => None }
+    }
+}
 const ALIGNMENT: usize = 256;
 const MAX_SHARD_BYTES: usize = 134_217_728; // 128 MiB
 
@@ -268,12 +284,13 @@ fn decode_elem_f32(raw: &[u8], idx: usize, dtype: &str) -> Result<f32, String> {
     Ok(val)
 }
 
-fn quantize_q4_0_rows(raw: &[u8], dtype: &str, rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+fn pack_rows(raw: &[u8], dtype: &str, rows: usize, cols: usize, precision: Precision) -> Result<Vec<u8>, String> {
     if cols % QK4_0 != 0 {
         return Err(format!("cols {cols} is not divisible by {QK4_0}"));
     }
     let blocks_per_row = cols / QK4_0;
-    let row_out_bytes = blocks_per_row * Q4_0_BLOCK_BYTES;
+    let block_bytes = precision.block_bytes();
+    let row_out_bytes = blocks_per_row * block_bytes;
     let elem_bytes = match dtype {
         "BF16" | "F16" => 2,
         "F32" => 4,
@@ -288,6 +305,11 @@ fn quantize_q4_0_rows(raw: &[u8], dtype: &str, rows: usize, cols: usize) -> Resu
         ));
     }
 
+    if precision == Precision::Bf16 {
+        if dtype != "BF16" { return Err(format!("Lossless BF16 packing requires BF16 input, got {dtype}")); }
+        return Ok(raw.to_vec());
+    }
+    let qmax = if precision == Precision::Q8 { 127.0 } else { 7.0 };
     let mut out = vec![0u8; rows * row_out_bytes];
     out.par_chunks_mut(row_out_bytes)
         .enumerate()
@@ -308,16 +330,22 @@ fn quantize_q4_0_rows(raw: &[u8], dtype: &str, rows: usize, cols: usize) -> Resu
                 let d_f16 = if amax == 0.0 {
                     f16::ZERO
                 } else {
-                    f16::from_f32(amax / 7.0)
+                    f16::from_f32(amax / qmax)
                 };
                 let d_f32 = d_f16.to_f32();
                 if !d_f32.is_finite() {
-                    return Err(format!("Non-finite Q4_0 scale at row {r} block {b}"));
+                    return Err(format!("Non-finite weight scale at row {r} block {b}"));
                 }
                 let inv_d = if d_f32 != 0.0 { 1.0 / d_f32 } else { 0.0 };
 
-                let blk = &mut out_row[b * Q4_0_BLOCK_BYTES..(b + 1) * Q4_0_BLOCK_BYTES];
+                let blk = &mut out_row[b * block_bytes..(b + 1) * block_bytes];
                 blk[0..2].copy_from_slice(&d_f16.to_le_bytes());
+                if precision == Precision::Q8 {
+                    for (byte, &v) in blk[2..].iter_mut().zip(&vals) {
+                        *byte = ((v * inv_d).round() as i32).clamp(-127, 127) as i8 as u8;
+                    }
+                    continue;
+                }
                 for j in 0..16 {
                     let q0 = ((vals[2 * j] * inv_d).round() as i32 + 8).clamp(0, 15) as u8;
                     let q1 = ((vals[2 * j + 1] * inv_d).round() as i32 + 8).clamp(0, 15) as u8;
@@ -367,9 +395,9 @@ fn verify_quantized_output(out_dir: &Path) -> Result<(), String> {
     let manifest: Manifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| format!("parse manifest.json: {e}"))?;
 
-    if manifest.format != "cellgemma-q4-v1" {
-        return Err(format!("Unexpected format: {}", manifest.format));
-    }
+    let precision = [Precision::Q4, Precision::Q8, Precision::Bf16]
+        .into_iter().find(|p| p.format() == manifest.format)
+        .ok_or_else(|| format!("Unexpected format: {}", manifest.format))?;
 
     let mut shard_sizes = HashMap::new();
     for s in &manifest.shards {
@@ -400,18 +428,20 @@ fn verify_quantized_output(out_dir: &Path) -> Result<(), String> {
         let mut buf = vec![0u8; t.bytes];
         f.read_exact(&mut buf).map_err(|e| format!("read {}: {e}", t.name))?;
 
-        if t.dtype == "Q4_0" {
+        if t.dtype == precision.dtype() {
+            if t.shape.len() != 2 || t.shape[1] % 32 != 0 { return Err(format!("Invalid matrix shape: {}", t.name)); }
             let rows = t.shape[0];
             let cols = t.shape[1];
-            let expected = rows * (cols / QK4_0) * Q4_0_BLOCK_BYTES;
+            let expected = rows * (cols / QK4_0) * precision.block_bytes();
             if t.bytes != expected {
                 return Err(format!("{} size mismatch: {} != {}", t.name, t.bytes, expected));
             }
-            for blk in buf.chunks_exact(Q4_0_BLOCK_BYTES) {
-                let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
-                if !d.is_finite() {
-                    return Err(format!("Non-finite Q4_0 scale in {}", t.name));
+            if precision == Precision::Bf16 {
+                if buf.chunks_exact(2).any(|b| !bf16::from_le_bytes([b[0], b[1]]).is_finite()) {
+                    return Err(format!("Non-finite BF16 weight in {}", t.name));
                 }
+            } else if buf.chunks_exact(precision.block_bytes()).any(|b| !f16::from_le_bytes([b[0], b[1]]).is_finite()) {
+                return Err(format!("Non-finite weight scale in {}", t.name));
             }
         } else if t.dtype == "F32" {
             for ch in buf.chunks_exact(4) {
@@ -435,7 +465,7 @@ fn verify_quantized_output(out_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
+fn run_quantize(raw_dir: &Path, out_dir: &Path, precision: Precision) -> Result<(), String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
 
     let index_path = raw_dir.join("model.safetensors.index.json");
@@ -455,27 +485,28 @@ fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
     let mut writer = ShardWriter::new(out_dir);
     let mut tensors_out: Vec<TensorInfo> = Vec::new();
 
-    // 1. Split model.embed_tokens.weight into 4 row-shards of 70560 rows each
+    // 1. Split the tied embedding matrix on whole rows within storage limits.
     {
         let name = "model.embed_tokens.weight";
         let shard_file = &index.weight_map[name];
         let (meta, raw) = readers[shard_file].read_tensor_bytes(name)?;
         assert_eq!(meta.shape, vec![282240, 2560]);
         let elem_bytes = 2; // BF16
-        let part_rows = 70560;
         let cols = 2560;
+        let num_parts = match precision { Precision::Q4 => 4, Precision::Q8 => 8, Precision::Bf16 => 12 };
+        let part_rows = 282240 / num_parts;
         let part_raw_bytes = part_rows * cols * elem_bytes;
-        for part in 0..4 {
+        for part in 0..num_parts {
             let row_offset = part * part_rows;
             let slice = &raw[part * part_raw_bytes..(part + 1) * part_raw_bytes];
-            let qdata = quantize_q4_0_rows(slice, &meta.dtype, part_rows, cols)?;
+            let qdata = pack_rows(slice, &meta.dtype, part_rows, cols, precision)?;
             let qlen = qdata.len();
             let (shard, offset) = writer.write_tensor(&qdata)?;
             let part_name = format!("{name}.part{part}");
             println!("Quantized {part_name} -> {shard} @ {offset} ({qlen} bytes)");
             tensors_out.push(TensorInfo {
                 name: part_name,
-                dtype: "Q4_0".to_string(),
+                dtype: precision.dtype().to_string(),
                 shape: vec![part_rows, cols],
                 shard,
                 offset,
@@ -498,7 +529,7 @@ fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
         let ple_dim = 256usize;
         let total_cols = num_layers * ple_dim;
         let blocks_per_layer_row = ple_dim / QK4_0;
-        let layer_q_bytes = vocab * blocks_per_layer_row * Q4_0_BLOCK_BYTES;
+        let layer_q_bytes = vocab * blocks_per_layer_row * precision.block_bytes();
         let mut layer_q_bufs: Vec<Vec<u8>> = (0..num_layers).map(|_| vec![0u8; layer_q_bytes]).collect();
 
         // Stream in row chunks to keep memory low
@@ -514,12 +545,12 @@ fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
             f.read_exact(&mut chunk_raw).map_err(|e| format!("read ple: {e}"))?;
 
             layer_q_bufs.par_iter_mut().enumerate().try_for_each(|(l, out_buf)| -> Result<(), String> {
-                let row_out_bytes = blocks_per_layer_row * Q4_0_BLOCK_BYTES;
+                let row_out_bytes = blocks_per_layer_row * precision.block_bytes();
                 for dr in 0..r_count {
                     let r = r_start + dr;
                     let src_row_off = dr * row_raw_bytes + l * ple_dim * 2;
                     let src_slice = &chunk_raw[src_row_off..src_row_off + ple_dim * 2];
-                    let q_row = quantize_q4_0_rows(src_slice, &meta.dtype, 1, ple_dim)?;
+                    let q_row = pack_rows(src_slice, &meta.dtype, 1, ple_dim, precision)?;
                     let dst_off = r * row_out_bytes;
                     out_buf[dst_off..dst_off + row_out_bytes].copy_from_slice(&q_row);
                 }
@@ -528,20 +559,23 @@ fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
         }
 
         for (l, qdata) in layer_q_bufs.into_iter().enumerate() {
-            let tname = format!("model.layers.{l}.per_layer_embeddings.weight");
-            let qlen = qdata.len();
-            let (shard, offset) = writer.write_tensor(&qdata)?;
-            println!("Quantized {tname} -> {shard} @ {offset} ({qlen} bytes)");
-            tensors_out.push(TensorInfo {
-                name: tname,
-                dtype: "Q4_0".to_string(),
-                shape: vec![vocab, ple_dim],
-                shard,
-                offset,
-                bytes: qlen,
-                row_offset: None,
-                total_shape: None,
-            });
+            let base = format!("model.layers.{l}.per_layer_embeddings.weight");
+            let parts = if qdata.len() > MAX_SHARD_BYTES { 2 } else { 1 };
+            let rows = vocab / parts;
+            let row_bytes = blocks_per_layer_row * precision.block_bytes();
+            for part in 0..parts {
+                let qlen = rows * row_bytes;
+                let start = part * qlen;
+                let (shard, offset) = writer.write_tensor(&qdata[start..start + qlen])?;
+                let name = if parts == 1 { base.clone() } else { format!("{base}.part{part}") };
+                println!("Packed {name} -> {shard} @ {offset} ({qlen} bytes)");
+                tensors_out.push(TensorInfo {
+                    name, dtype: precision.dtype().to_string(), shape: vec![rows, ple_dim],
+                    shard, offset, bytes: qlen,
+                    row_offset: (parts > 1).then_some(part * rows),
+                    total_shape: (parts > 1).then_some(vec![vocab, ple_dim]),
+                });
+            }
         }
     }
 
@@ -562,12 +596,12 @@ fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
         if meta.shape.len() == 2 {
             let rows = meta.shape[0];
             let cols = meta.shape[1];
-            let qdata = quantize_q4_0_rows(&raw, &meta.dtype, rows, cols)?;
+            let qdata = pack_rows(&raw, &meta.dtype, rows, cols, precision)?;
             let qlen = qdata.len();
             let (shard, offset) = writer.write_tensor(&qdata)?;
             tensors_out.push(TensorInfo {
                 name,
-                dtype: "Q4_0".to_string(),
+                dtype: precision.dtype().to_string(),
                 shape: meta.shape,
                 shard,
                 offset,
@@ -597,7 +631,7 @@ fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
     let total_bytes: u64 = writer.shards.iter().map(|s| s.bytes as u64).sum();
 
     let manifest = Manifest {
-        format: "cellgemma-q4-v1".to_string(),
+        format: precision.format().to_string(),
         model_id: "google/cellgemma-e4b".to_string(),
         block_size: QK4_0,
         alignment: ALIGNMENT,
@@ -643,7 +677,8 @@ fn run_quantize(raw_dir: &Path, out_dir: &Path) -> Result<(), String> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut raw_dir = PathBuf::from("models/cellgemma-e4b-raw");
-    let mut out_dir = PathBuf::from("models/cellgemma-e4b-q4");
+    let mut out_dir = None;
+    let mut precision = Precision::Q4;
     let mut verify_only = false;
 
     let mut i = 1;
@@ -655,7 +690,14 @@ fn main() {
             }
             "--out-dir" => {
                 i += 1;
-                out_dir = PathBuf::from(&args[i]);
+                out_dir = args.get(i).map(PathBuf::from);
+                if out_dir.is_none() { eprintln!("--out-dir requires a path"); std::process::exit(2); }
+            }
+            "--precision" => {
+                i += 1;
+                precision = args.get(i).and_then(|x| Precision::parse(x)).unwrap_or_else(|| {
+                    eprintln!("--precision must be q4, q8 or bf16"); std::process::exit(2)
+                });
             }
             "--verify-only" => {
                 verify_only = true;
@@ -668,10 +710,17 @@ fn main() {
         i += 1;
     }
 
+    let out_dir = out_dir.unwrap_or_else(|| PathBuf::from(format!("models/cellgemma-e4b-{}", match precision {
+        Precision::Q4 => "q4", Precision::Q8 => "q8", Precision::Bf16 => "bf16",
+    })));
+    if !verify_only && out_dir.join("manifest.json").exists() {
+        eprintln!("Refusing to overwrite a packaged model; choose an empty output directory.");
+        std::process::exit(2);
+    }
     let res = if verify_only {
         verify_quantized_output(&out_dir)
     } else {
-        run_quantize(&raw_dir, &out_dir)
+        run_quantize(&raw_dir, &out_dir, precision)
     };
     if let Err(e) = res {
         eprintln!("ERROR: {e}");
@@ -690,7 +739,7 @@ mod tests {
         for &v in &vals {
             raw.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
         }
-        let q = quantize_q4_0_rows(&raw, "BF16", 1, 32).unwrap();
+        let q = pack_rows(&raw, "BF16", 1, 32, Precision::Q4).unwrap();
         assert_eq!(q.len(), 18);
 
         let d = f16::from_le_bytes([q[0], q[1]]).to_f32();
@@ -712,6 +761,6 @@ mod tests {
         let nan_bytes = bf16::NAN.to_le_bytes();
         raw[0] = nan_bytes[0];
         raw[1] = nan_bytes[1];
-        assert!(quantize_q4_0_rows(&raw, "BF16", 1, 32).is_err());
+        assert!(pack_rows(&raw, "BF16", 1, 32, Precision::Q4).is_err());
     }
 }

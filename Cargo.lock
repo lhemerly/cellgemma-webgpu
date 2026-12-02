@@ -139,6 +139,7 @@ dependencies = [
  "bytemuck",
  "cellgemma-core",
  "half",
+ "js-sys",
  "log",
  "pollster",
  "serde",

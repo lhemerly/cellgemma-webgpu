@@ -27,6 +27,45 @@ fn read_u32_at_even(byte_off: u32) -> u32 {
     return (lo >> 16u) | (hi << 16u);
 }
 
+fn unpack_i8(word: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(i32(word << 24u) >> 24),
+        f32(i32(word << 16u) >> 24),
+        f32(i32(word << 8u) >> 24),
+        f32(i32(word) >> 24),
+    );
+}
+
+fn unpack_bf16_pair(word: u32) -> vec2<f32> {
+    return vec2<f32>(bitcast<f32>(word << 16u), bitcast<f32>(word & 0xffff0000u));
+}
+
+fn unpack_block_group(off: u32, u: u32) -> array<vec4<f32>, 2> {
+    if (WEIGHT_MODE == 1u) {
+        let pos = off + 2u + u * 8u;
+        return array<vec4<f32>, 2>(unpack_i8(read_u32_at_even(pos)), unpack_i8(read_u32_at_even(pos + 4u)));
+    }
+    if (WEIGHT_MODE == 2u) {
+        let pos = off + u * 16u;
+        return array<vec4<f32>, 2>(
+            vec4<f32>(unpack_bf16_pair(read_u32_at_even(pos)), unpack_bf16_pair(read_u32_at_even(pos + 4u))),
+            vec4<f32>(unpack_bf16_pair(read_u32_at_even(pos + 8u)), unpack_bf16_pair(read_u32_at_even(pos + 12u))),
+        );
+    }
+    let word = read_u32_at_even(off + 2u + u * 4u);
+    return array<vec4<f32>, 2>(
+        vec4<f32>(f32(i32(word & 0xfu) - 8), f32(i32((word >> 4u) & 0xfu) - 8),
+                  f32(i32((word >> 8u) & 0xfu) - 8), f32(i32((word >> 12u) & 0xfu) - 8)),
+        vec4<f32>(f32(i32((word >> 16u) & 0xfu) - 8), f32(i32((word >> 20u) & 0xfu) - 8),
+                  f32(i32((word >> 24u) & 0xfu) - 8), f32(i32((word >> 28u) & 0xfu) - 8)),
+    );
+}
+
+fn block_scale(off: u32) -> f32 {
+    if (WEIGHT_MODE == 2u) { return 1.0; }
+    return read_f16_at_even(off);
+}
+
 var<workgroup> smem: array<f32, 64>;
 var<workgroup> smem4: array<vec4<f32>, 64>;
 var<workgroup> smem4_hi: array<vec4<f32>, 64>;
@@ -43,34 +82,24 @@ fn gemv_q4(
     }
 
     let num_blocks = params.K / 32u;
-    let row_byte_base = row * num_blocks * 18u;
+    let row_byte_base = row * num_blocks * WEIGHT_BLOCK_BYTES;
     var acc: f32 = 0.0;
 
     var blk = lid.x;
     while (blk < num_blocks) {
-        let blk_off = row_byte_base + blk * 18u;
-        let d = read_f16_at_even(blk_off);
+        let blk_off = row_byte_base + blk * WEIGHT_BLOCK_BYTES;
+        let d = block_scale(blk_off);
         let k_base = blk * 32u;
 
         var blk_sum: f32 = 0.0;
         for (var u = 0u; u < 4u; u++) {
-            let q_word = read_u32_at_even(blk_off + 2u + u * 4u);
             let ku = k_base + u * 8u;
             let x0 = vec4<f32>(x[ku], x[ku + 1u], x[ku + 2u], x[ku + 3u]);
             let x1 = vec4<f32>(x[ku + 4u], x[ku + 5u], x[ku + 6u], x[ku + 7u]);
 
-            let q0 = vec4<f32>(
-                f32(i32(q_word & 0xFu) - 8),
-                f32(i32((q_word >> 4u) & 0xFu) - 8),
-                f32(i32((q_word >> 8u) & 0xFu) - 8),
-                f32(i32((q_word >> 12u) & 0xFu) - 8),
-            );
-            let q1 = vec4<f32>(
-                f32(i32((q_word >> 16u) & 0xFu) - 8),
-                f32(i32((q_word >> 20u) & 0xFu) - 8),
-                f32(i32((q_word >> 24u) & 0xFu) - 8),
-                f32(i32((q_word >> 28u) & 0xFu) - 8),
-            );
+            let q = unpack_block_group(blk_off, u);
+            let q0 = q[0];
+            let q1 = q[1];
             blk_sum += dot(x0, q0) + dot(x1, q1);
         }
         acc += d * blk_sum;
@@ -114,32 +143,22 @@ fn gemm_q4(
     let m7 = min(m_base + 7u, params.M - 1u);
 
     let num_blocks = params.K / 32u;
-    let row_byte_base = row * num_blocks * 18u;
+    let row_byte_base = row * num_blocks * WEIGHT_BLOCK_BYTES;
     var acc0: vec4<f32> = vec4<f32>(0.0);
     var acc1: vec4<f32> = vec4<f32>(0.0);
 
     var blk = lid.x;
     while (blk < num_blocks) {
-        let blk_off = row_byte_base + blk * 18u;
-        let d = read_f16_at_even(blk_off);
+        let blk_off = row_byte_base + blk * WEIGHT_BLOCK_BYTES;
+        let d = block_scale(blk_off);
         let k_base = blk * 32u;
 
         var b0: vec4<f32> = vec4<f32>(0.0);
         var b1: vec4<f32> = vec4<f32>(0.0);
         for (var u = 0u; u < 4u; u++) {
-            let q_word = read_u32_at_even(blk_off + 2u + u * 4u);
-            let q0 = vec4<f32>(
-                f32(i32(q_word & 0xFu) - 8),
-                f32(i32((q_word >> 4u) & 0xFu) - 8),
-                f32(i32((q_word >> 8u) & 0xFu) - 8),
-                f32(i32((q_word >> 12u) & 0xFu) - 8),
-            );
-            let q1 = vec4<f32>(
-                f32(i32((q_word >> 16u) & 0xFu) - 8),
-                f32(i32((q_word >> 20u) & 0xFu) - 8),
-                f32(i32((q_word >> 24u) & 0xFu) - 8),
-                f32(i32((q_word >> 28u) & 0xFu) - 8),
-            );
+            let q = unpack_block_group(blk_off, u);
+            let q0 = q[0];
+            let q1 = q[1];
             let ku = k_base + u * 8u;
 
             let k0 = m0 * params.K + ku;

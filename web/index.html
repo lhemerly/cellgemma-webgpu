@@ -13,7 +13,7 @@
       <div class="brand-dot"></div>
       <div>
         <h1>CellGemma WebGPU Lab</h1>
-        <span class="subtitle">Independent browser port of Google DeepMind’s CellGemma E4B · Q4_0 · Research preview</span>
+        <span class="subtitle">Independent browser port of Google DeepMind’s CellGemma E4B · Research preview</span>
       </div>
     </div>
 
@@ -26,7 +26,7 @@
   </header>
 
   <aside class="research-note">
-    <strong>Research preview only.</strong> This model predicts changes in gene expression under experimental conditions. It does not predict whether a treatment will help a patient. Do not enter patient information or use results to make medical decisions. Quantized output has not been validated against the original model.
+    <strong>Research preview only.</strong> This model predicts changes in gene expression under experimental conditions. It does not predict whether a treatment will help a patient. Do not enter patient information or use results to make medical decisions.
   </aside>
 
   <!-- VRAM Budget Strip -->
@@ -36,7 +36,7 @@
       <span class="vram-numbers" id="vram-numbers">Calculating...</span>
     </div>
     <div class="vram-bar" id="vram-bar">
-      <div class="vram-seg seg-weights" id="seg-weights" title="Q4_0 Weights"></div>
+      <div class="vram-seg seg-weights" id="seg-weights" title="Weights"></div>
       <div class="vram-seg seg-ple" id="seg-ple" title="PLE Tables"></div>
       <div class="vram-seg seg-kv" id="seg-kv" title="KV Cache (24 unique layers)"></div>
       <div class="vram-seg seg-scratch" id="seg-scratch" title="FlashAttention Scratch"></div>
@@ -53,7 +53,16 @@
   <section class="loader-panel" id="loader-panel">
     <div class="loader-grid">
       <div class="card">
-        <h3>1. Load the model (about 4.2 GiB download)</h3>
+        <h3>1. Choose and load a model</h3>
+        <div class="loader-row">
+          <label for="precision-select">Weights</label>
+          <select id="precision-select">
+            <option value="q4">Q4 · smaller download (~4.2 GiB)</option>
+            <option value="q8">Q8 · higher precision (~7.8 GiB)</option>
+            <option value="bf16">BF16 · original weights (~14.5 GiB)</option>
+          </select>
+        </div>
+        <div class="muted-note" id="precision-note"></div>
         <div class="loader-row">
           <input type="text" id="manifest-url" value="/models/cellgemma-e4b-q4/manifest.json" placeholder="/models/cellgemma-e4b-q4/manifest.json" />
           <button class="btn btn-primary" id="btn-load-url">Load from URL</button>
@@ -261,8 +270,8 @@
             <div class="lever-inline">
               <label for="ple-toggle">PLE Placement</label>
               <select id="ple-toggle">
-                <option value="gpu">GPU Resident (~1.7 GB)</option>
-                <option value="cpu">CPU Offload (0 MB VRAM)</option>
+                <option value="gpu">On GPU</option>
+                <option value="cpu">Offload embeddings to system RAM</option>
               </select>
             </div>
           </div>

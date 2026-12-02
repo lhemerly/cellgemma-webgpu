@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CellGemma WebGPU Lab</title>
+  <meta http-equiv="Content-Security-Policy" content="script-src 'self' 'wasm-unsafe-eval'; object-src 'none'; base-uri 'none'" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>CellGemma WebGPU Lab</h1>
+        <span class="subtitle">Independent browser port of Google DeepMind’s CellGemma E4B · Q4_0 · Research preview</span>
+      </div>
+    </div>
+
+    <div class="topbar-status">
+      <div class="status-pill" id="pill-webgpu">WebGPU: probing...</div>
+      <div class="status-pill" id="pill-wasm">Wasm: loading...</div>
+      <div class="status-pill" id="pill-model">Model: not loaded</div>
+      <button class="btn btn-secondary btn-sm" id="btn-toggle-loader">Model &amp; GPU Setup</button>
+    </div>
+  </header>
+
+  <aside class="research-note">
+    <strong>Research preview only.</strong> This model predicts changes in gene expression under experimental conditions. It does not predict whether a treatment will help a patient. Do not enter patient information or use results to make medical decisions. Quantized output has not been validated against the original model.
+  </aside>
+
+  <!-- VRAM Budget Strip -->
+  <section class="vram-strip">
+    <div class="vram-header">
+      <span class="vram-title">Estimated GPU memory</span>
+      <span class="vram-numbers" id="vram-numbers">Calculating...</span>
+    </div>
+    <div class="vram-bar" id="vram-bar">
+      <div class="vram-seg seg-weights" id="seg-weights" title="Q4_0 Weights"></div>
+      <div class="vram-seg seg-ple" id="seg-ple" title="PLE Tables"></div>
+      <div class="vram-seg seg-kv" id="seg-kv" title="KV Cache (24 unique layers)"></div>
+      <div class="vram-seg seg-scratch" id="seg-scratch" title="FlashAttention Scratch"></div>
+    </div>
+    <div class="vram-legend">
+      <span><i class="dot dot-weights"></i>Weights</span>
+      <span><i class="dot dot-ple"></i>PLE (<span id="ple-mode-label">GPU</span>)</span>
+      <span><i class="dot dot-kv"></i>KV Cache (24 unique / 18 shared)</span>
+      <span><i class="dot dot-scratch"></i>FlashAttn Scratch</span>
+    </div>
+  </section>
+
+  <!-- Collapsible Model Loader & WebGPU Diagnostics -->
+  <section class="loader-panel" id="loader-panel">
+    <div class="loader-grid">
+      <div class="card">
+        <h3>1. Load the model (about 4.2 GiB download)</h3>
+        <div class="loader-row">
+          <input type="text" id="manifest-url" value="/models/cellgemma-e4b-q4/manifest.json" placeholder="/models/cellgemma-e4b-q4/manifest.json" />
+          <button class="btn btn-primary" id="btn-load-url">Load from URL</button>
+        </div>
+        <div class="loader-row">
+          <label class="file-btn">
+            Pick Local Model Folder (webkitdirectory)
+            <input type="file" id="folder-picker" webkitdirectory directory multiple hidden />
+          </label>
+          <button class="btn btn-secondary" id="btn-fs-picker">File System Access API</button>
+        </div>
+        <div class="progress-wrap" id="load-progress-wrap" hidden>
+          <div class="progress-meta">
+            <span id="load-progress-label">Preparing...</span>
+            <span id="load-progress-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="load-progress-fill"></div>
+          </div>
+        </div>
+        <div class="muted-note" id="auto-detect-note">Checking /models/cellgemma-e4b-q4/manifest.json...</div>
+      </div>
+
+      <div class="card">
+        <h3>2. WebGPU Adapter &amp; FlashAttention Diagnostics</h3>
+        <dl class="diag-list" id="adapter-diag-list">
+          <dt>Adapter</dt><dd id="diag-name">—</dd>
+          <dt>Device Type</dt><dd id="diag-type">—</dd>
+          <dt>maxBufferSize</dt><dd id="diag-max-buf">—</dd>
+          <dt>maxStorageBufferBindingSize</dt><dd id="diag-max-storage">—</dd>
+          <dt>maxComputeWorkgroupStorageSize</dt><dd id="diag-wg-mem">—</dd>
+        </dl>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main 3-Column Workbench -->
+  <main class="workbench">
+    <!-- COLUMN 1: SMILES Substance Selector & Multi-Modal Perturbation Studio -->
+    <section class="col col-left">
+      <div class="card">
+        <div class="card-header">
+          <h2>1. Perturbation &amp; Molecular Studio</h2>
+          <span class="badge" id="mol-count-badge">28 compounds</span>
+        </div>
+
+        <div class="search-row">
+          <input type="text" id="mol-search" placeholder="Search SciPlex / L1000 / Tahoe compounds, MoA, target..." />
+          <select id="mol-class-filter">
+            <option value="">All Classes</option>
+          </select>
+        </div>
+
+        <div class="mol-list" id="mol-list"></div>
+
+        <hr class="sep" />
+
+        <div class="field-group">
+          <label for="smiles-input">Custom SMILES Editor</label>
+          <div class="smiles-input-row">
+            <input type="text" id="drug-name-input" placeholder="Drug name" value="Vorinostat (SAHA)" />
+            <span class="badge" id="smiles-valid-badge">Valid SMILES</span>
+          </div>
+          <textarea id="smiles-input" rows="2" spellcheck="false" placeholder="Enter SMILES string...">O=C(CCCCCCC(=O)Nc1ccccc1)NO</textarea>
+        </div>
+
+        <!-- Live 2D Structure SVG + Descriptors -->
+        <div class="mol-preview-box">
+          <div id="mol-svg-container" class="mol-svg-container"></div>
+          <div class="descriptor-grid" id="descriptor-grid"></div>
+        </div>
+
+        <!-- Dose / Concentration Lever -->
+        <div class="field-group">
+          <div class="label-row">
+            <label for="dose-slider">Concentration / Dose (log-scale)</label>
+            <div class="dose-inputs">
+              <input type="number" id="dose-number" step="any" min="0.0001" value="1.0" />
+              <select id="dose-unit">
+                <option value="nM">nM</option>
+                <option value="uM" selected>uM</option>
+                <option value="mM">mM</option>
+              </select>
+            </div>
+          </div>
+          <input type="range" id="dose-slider" min="-3" max="3" step="0.05" value="0" />
+          <div class="dose-actions">
+            <button class="btn btn-primary btn-sm" id="btn-add-sm">+ Add Small Molecule</button>
+            <button class="btn btn-secondary btn-sm" id="btn-dose-sweep" title="Queue 0.01, 0.1, 1.0, 10 uM sweep">Queue Dose-Response Sweep</button>
+          </div>
+        </div>
+
+        <hr class="sep" />
+
+        <!-- Multi-modal & Combinatorial Perturbation Builder -->
+        <div class="field-group">
+          <h3>Multi-Modal &amp; Combinatorial Stack</h3>
+          <div class="tabs-mini" id="modal-tabs">
+            <button class="tab-btn active" data-modal="crispr">CRISPR KD</button>
+            <button class="tab-btn" data-modal="cytokine">Cytokine</button>
+            <button class="tab-btn" data-modal="clinical">Clinical</button>
+          </div>
+
+          <div class="modal-pane" id="pane-crispr">
+            <div class="loader-row">
+              <input type="text" id="crispr-gene-input" list="kg-gene-datalist" placeholder="Gene symbol (e.g. TP53, MYC, BRD4)" />
+              <button class="btn btn-secondary btn-sm" id="btn-add-crispr">+ Add CRISPR</button>
+            </div>
+          </div>
+
+          <div class="modal-pane" id="pane-cytokine" hidden>
+            <div class="loader-row">
+              <input type="text" id="cytokine-gene-input" list="kg-gene-datalist" placeholder="Cytokine (e.g. IFNG, TNF, IL6)" />
+              <button class="btn btn-secondary btn-sm" id="btn-add-cytokine">+ Add Cytokine</button>
+            </div>
+          </div>
+
+          <div class="modal-pane" id="pane-clinical" hidden>
+            <div class="loader-row">
+              <input type="text" id="clinical-text-input" placeholder="Published research condition (no patient data)" />
+              <button class="btn btn-secondary btn-sm" id="btn-add-clinical">+ Add Clinical</button>
+            </div>
+          </div>
+
+          <datalist id="kg-gene-datalist"></datalist>
+
+          <div class="stack-header">
+            <span>Active Perturbations (<span id="stack-count">1</span>)</span>
+            <button class="btn-link" id="btn-clear-stack">Clear all</button>
+          </div>
+          <div class="pert-stack" id="pert-stack"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- COLUMN 2: Datasets, Controls, Sampling Levers & Prompt -->
+    <section class="col col-center">
+      <div class="card">
+        <div class="card-header">
+          <h2>2. Sets, Baseline &amp; Levers</h2>
+          <span class="badge badge-accent" id="dataset-badge">sciplex</span>
+        </div>
+
+        <!-- Dataset & Stage 2 ExpressionDecoder Selector -->
+        <div class="field-group">
+          <label for="dataset-select">Dataset &amp; Stage 2 ExpressionDecoder (13 supported)</label>
+          <select id="dataset-select"></select>
+          <div class="muted-note" id="dataset-desc"></div>
+        </div>
+
+        <!-- Baseline Cell / Control Profile -->
+        <div class="field-group">
+          <div class="label-row">
+            <label for="control-select">Baseline Cell / Control Profile</label>
+            <label class="btn-link file-link">
+              Upload JSON/CSV
+              <input type="file" id="control-upload" accept=".json,.csv,.tsv,.txt" hidden />
+            </label>
+          </div>
+          <select id="control-select"></select>
+
+          <div class="tabs-mini" id="control-tabs">
+            <button class="tab-btn active" data-ctab="source">Source Genes (<span id="source-count">0</span>)</button>
+            <button class="tab-btn" data-ctab="meanglobal">Mean Global (<span id="mg-count">0</span>)</button>
+          </div>
+
+          <div class="search-row">
+            <input type="text" id="gene-filter-input" placeholder="Filter or add gene (e.g. TP53)..." />
+            <button class="btn btn-secondary btn-sm" id="btn-add-gene-expr">+ Set Gene</button>
+          </div>
+
+          <div class="gene-expr-table-wrap" id="gene-expr-table-wrap"></div>
+        </div>
+
+        <hr class="sep" />
+
+        <!-- Model & Sampling Levers -->
+        <div class="field-group">
+          <h3>Sampling &amp; WebGPU Engine Levers</h3>
+          <div class="levers-grid">
+            <div class="lever">
+              <label>Temperature <span class="val" id="val-temp">0.70</span></label>
+              <input type="range" id="lever-temp" min="0" max="2" step="0.05" value="0.7" />
+            </div>
+            <div class="lever">
+              <label>Top-P <span class="val" id="val-topp">0.95</span></label>
+              <input type="range" id="lever-topp" min="0.1" max="1" step="0.01" value="0.95" />
+            </div>
+            <div class="lever">
+              <label>Top-K <span class="val" id="val-topk">40</span></label>
+              <input type="range" id="lever-topk" min="0" max="200" step="1" value="40" />
+            </div>
+            <div class="lever">
+              <label>Max New Tokens <span class="val" id="val-maxtok">1024</span></label>
+              <input type="range" id="lever-maxtok" min="64" max="8192" step="64" value="1024" />
+            </div>
+          </div>
+
+          <div class="levers-row-2">
+            <div class="lever-inline">
+              <label for="lever-seed">Seed</label>
+              <input type="number" id="lever-seed" value="42" />
+              <button class="btn btn-secondary btn-sm" id="btn-rand-seed">Rnd</button>
+            </div>
+            <div class="lever-inline">
+              <label for="ple-toggle">PLE Placement</label>
+              <select id="ple-toggle">
+                <option value="gpu">GPU Resident (~1.7 GB)</option>
+                <option value="cpu">CPU Offload (0 MB VRAM)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="telemetry-mini">
+            <span>FlashAttention: <code>var&lt;workgroup&gt;</code> tiled online-softmax</span>
+            <span>42L: 35 sliding (w=512, d=256) · 7 full (d=512) · 24 unique KV</span>
+          </div>
+        </div>
+
+        <hr class="sep" />
+
+        <!-- Exact CellGemma Prompt Inspector -->
+        <div class="field-group">
+          <div class="label-row">
+            <label>Exact CellGemma Prompt (<span id="prompt-tokens">0</span> tokens)</label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="raw-prompt-override" /> Edit Raw
+            </label>
+          </div>
+          <textarea id="prompt-preview" rows="6" readonly spellcheck="false"></textarea>
+        </div>
+
+        <div class="run-actions">
+          <button class="btn btn-primary btn-lg" id="btn-run">Run Perturbation</button>
+          <button class="btn btn-danger" id="btn-abort" disabled>Abort</button>
+        </div>
+        <div class="status-line" id="run-status-line">Ready.</div>
+      </div>
+    </section>
+
+    <!-- COLUMN 3: Live DEGs, Charts, Stage 2 Decoder & Run History -->
+    <section class="col col-right">
+      <div class="card">
+        <div class="card-header">
+          <h2>3. Perturbation Workbench &amp; Outputs</h2>
+          <div class="export-btns">
+            <button class="btn btn-secondary btn-sm" id="btn-export-json" disabled>Export JSON</button>
+            <button class="btn btn-secondary btn-sm" id="btn-export-csv" disabled>Export CSV</button>
+          </div>
+        </div>
+
+        <!-- Live Telemetry -->
+        <div class="telemetry-bar">
+          <div class="stat-box"><span>Prefill</span><strong id="tel-prefill">—</strong></div>
+          <div class="stat-box"><span>Decode</span><strong id="tel-decode">—</strong></div>
+          <div class="stat-box"><span>Tokens</span><strong id="tel-tokens">0</strong></div>
+          <div class="stat-box up"><span>+UP DEGs</span><strong id="tel-up">0</strong></div>
+          <div class="stat-box down"><span>-DOWN DEGs</span><strong id="tel-down">0</strong></div>
+        </div>
+
+        <!-- Streaming DEG Feed -->
+        <div class="field-group">
+          <div class="label-row">
+            <label>Live Streaming +GENE / -GENE DEG Feed</label>
+            <label class="checkbox-inline"><input type="checkbox" id="toggle-raw-stream" /> Raw text</label>
+          </div>
+          <div class="deg-feed" id="deg-feed">
+            <div class="chart-empty">Streamed upregulated (+GENE) and downregulated (-GENE) tokens appear here in real time.</div>
+          </div>
+          <pre class="raw-stream-box" id="raw-stream-box" hidden></pre>
+        </div>
+
+        <!-- Interactive SVG Charts -->
+        <div class="tabs-mini" id="chart-tabs">
+          <button class="tab-btn active" data-chart="volcano">Volcano / Ranked LFC</button>
+          <button class="tab-btn" data-chart="bars">Up vs Down Bars</button>
+          <button class="tab-btn" data-chart="compare">Run-vs-Run Diff</button>
+        </div>
+        <div class="chart-box" id="chart-box"></div>
+
+        <!-- Stage 2 ExpressionDecoder Table -->
+        <div class="field-group">
+          <div class="label-row">
+            <label>Stage 2 ExpressionDecoder (<span id="decoder-dataset-label">sciplex</span>)</label>
+            <input type="text" id="deg-table-filter" class="input-sm" placeholder="Filter DEGs..." />
+          </div>
+          <div class="deg-table-wrap">
+            <table class="deg-table">
+              <thead>
+                <tr>
+                  <th>Rank</th>
+                  <th>Gene</th>
+                  <th>Baseline</th>
+                  <th>Predicted</th>
+                  <th>LFC</th>
+                </tr>
+              </thead>
+              <tbody id="deg-table-body">
+                <tr><td colspan="5" class="empty-cell">No decoded expression results yet.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Run History / Experiment Queue -->
+        <div class="field-group">
+          <div class="label-row">
+            <label>Run History &amp; Experiment Queue (<span id="history-count">0</span>)</label>
+            <button class="btn-link" id="btn-clear-history">Clear</button>
+          </div>
+          <div class="history-list" id="history-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="chart-tooltip" id="chart-tooltip" hidden></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

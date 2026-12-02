@@ -1,0 +1,30 @@
+/* tslint:disable */
+/* eslint-disable */
+export const memory: WebAssembly.Memory;
+export const __wbg_cellgemmaengine_free: (a: number, b: number) => void;
+export const cellgemmaengine_abort: (a: number) => void;
+export const cellgemmaengine_adapterInfo: (a: number) => [number, number, number];
+export const cellgemmaengine_buildPrompt: (a: number, b: any) => [number, number, number];
+export const cellgemmaengine_create: (a: number) => any;
+export const cellgemmaengine_datasets: (a: number) => [number, number, number];
+export const cellgemmaengine_decodeExpression: (a: number, b: number, c: number, d: any, e: any, f: any) => [number, number, number];
+export const cellgemmaengine_generate: (a: number, b: any, c: number, d: number) => any;
+export const cellgemmaengine_isLoaded: (a: number) => number;
+export const cellgemmaengine_loadFromFiles: (a: number, b: any, c: number) => any;
+export const cellgemmaengine_loadFromUrl: (a: number, b: number, c: number, d: number) => any;
+export const cellgemmaengine_tokenize: (a: number, b: number, c: number) => [number, number, number, number];
+export const cellgemmaengine_vramStats: (a: number) => [number, number, number];
+export const parseDegs: (a: number, b: number) => [number, number, number];
+export const version: () => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h0531fd743f4bc429: (a: number, b: number, c: any) => [number, number];
+export const wasm_bindgen__convert__closures_____invoke__h8c223939539c9d7c: (a: number, b: number, c: any, d: any) => void;
+export const wasm_bindgen__convert__closures_____invoke__hbb3d1cbca03b01c0: (a: number, b: number, c: any) => void;
+export const __wbindgen_malloc: (a: number, b: number) => number;
+export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
+export const __wbindgen_exn_store: (a: number) => void;
+export const __externref_table_alloc: () => number;
+export const __wbindgen_externrefs: WebAssembly.Table;
+export const __wbindgen_destroy_closure: (a: number, b: number) => void;
+export const __externref_table_dealloc: (a: number) => void;
+export const __wbindgen_start: () => void;

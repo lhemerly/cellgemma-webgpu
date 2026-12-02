@@ -1,0 +1,1002 @@
+import { CURATED_MOLECULES } from "./molecules.js";
+import { parseSmiles, computeDescriptors, renderSmilesSvg } from "./smiles_renderer.js";
+import {
+  DATASETS,
+  DEFAULT_KG_GENES,
+  DEFAULT_CONTROL_PROFILES,
+  normalizeControlsJson,
+  parseCustomControlFile,
+} from "./datasets.js";
+import {
+  renderVolcanoScatter,
+  renderDivergingBarChart,
+  renderRunComparison,
+} from "./charts.js";
+import { WasmBridge } from "./wasm_bridge.js";
+
+const bridge = new WasmBridge();
+const LOCAL_MODEL = "/models/cellgemma-e4b-q4/manifest.json";
+const HOSTED_MODEL = "https://huggingface.co/lhemerly/cellgemma-e4b-q4-webgpu/resolve/main/manifest.json";
+const isPublicDemo = location.hostname === "lhemerly.github.io";
+const esc = value => String(value).replace(/[&<>"']/g, c => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+}[c]));
+
+const state = {
+  selectedMolId: "vorinostat",
+  perturbations: [
+    {
+      type: "small_molecule",
+      drugName: "Vorinostat (SAHA)",
+      smiles: "O=C(CCCCCCC(=O)Nc1ccccc1)NO",
+      concentration: "1 uM",
+    },
+  ],
+  dataset: "sciplex",
+  controls: [...DEFAULT_CONTROL_PROFILES],
+  selectedControlId: DEFAULT_CONTROL_PROFILES[0].id,
+  activeControlTab: "source", // "source" | "meanglobal"
+  kgGenes: { ...DEFAULT_KG_GENES },
+  pleMode: "cpu",
+  activeChart: "volcano",
+  isRunning: false,
+  queue: [],
+  history: [],
+  activeRunId: null,
+  compareRunAId: null,
+  compareRunBId: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let i = 0;
+  let v = bytes;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v.toFixed(i >= 2 ? 2 : 0)} ${units[i]}`;
+}
+
+function activeControl() {
+  return state.controls.find((c) => c.id === state.selectedControlId) || state.controls[0];
+}
+
+// ============================================================================
+// Initialization
+// ============================================================================
+async function initApp() {
+  if (isPublicDemo) {
+    $("manifest-url").value = HOSTED_MODEL;
+    $("btn-load-url").textContent = "Download and load model";
+  }
+  initMoleculeLibrary();
+  initDatasets();
+  initControls();
+  initKgDatalist();
+  wireEvents();
+
+  updateSmilesPreview();
+  renderPerturbationStack();
+  updatePromptPreview();
+  updateVramMeter();
+  renderActiveChart();
+
+  const diag = await bridge.init();
+  updateDiagnosticsUi(diag);
+  if (isPublicDemo) {
+    $("auto-detect-note").textContent = "Model files are served by Hugging Face. Inference runs in this browser. Use a desktop browser with WebGPU.";
+  } else {
+    await autoDetectLocalAssets();
+  }
+}
+
+function updateDiagnosticsUi(diag) {
+  const gpuPill = $("pill-webgpu");
+  const wasmPill = $("pill-wasm");
+  const a = diag.adapter || {};
+
+  if (a.supported) {
+    gpuPill.textContent = `WebGPU: ${a.name || a.architecture || "available"}`;
+    gpuPill.className = "status-pill ok";
+  } else {
+    gpuPill.textContent = `WebGPU: ${a.name || "unavailable"}`;
+    gpuPill.className = "status-pill err";
+  }
+
+  if (diag.wasmAvailable) {
+    wasmPill.textContent = "Wasm: ready";
+    wasmPill.className = "status-pill ok";
+  } else {
+    wasmPill.textContent = diag.wasmError ? "Wasm: unavailable" : "Wasm: not ready";
+    wasmPill.title = diag.wasmError || "";
+    wasmPill.className = "status-pill warn";
+  }
+
+  $("diag-name").textContent = a.name || "—";
+  $("diag-type").textContent = `${a.deviceType || "—"} (${a.vendor || "—"})`;
+  $("diag-max-buf").textContent = a.maxBufferSize ? formatBytes(a.maxBufferSize) : "—";
+  $("diag-max-storage").textContent = a.maxStorageBufferBindingSize
+    ? formatBytes(a.maxStorageBufferBindingSize)
+    : "—";
+  $("diag-wg-mem").textContent = a.maxComputeWorkgroupStorageSize
+    ? formatBytes(a.maxComputeWorkgroupStorageSize)
+    : "—";
+
+  updateVramMeter();
+}
+
+async function autoDetectLocalAssets() {
+  const note = $("auto-detect-note");
+  try {
+    const res = await fetch(LOCAL_MODEL, { method: "HEAD" });
+    if (res.ok) {
+      note.textContent =
+        "Detected /models/cellgemma-e4b-q4/manifest.json on local server. Click 'Load from URL' to load into WebGPU.";
+      note.style.color = "var(--up)";
+    } else {
+      note.textContent =
+        "No local manifest at /models/cellgemma-e4b-q4/manifest.json yet. Use URL or local folder picker.";
+    }
+  } catch {
+    note.textContent = "Server manifest probe skipped; use URL or local folder picker.";
+  }
+
+  // Enrich controls_sample.json & kg_sentences.json if served
+  for (const base of ["/models/cellgemma-e4b-q4", "/models/cellgemma-e4b-raw"]) {
+    try {
+      const cRes = await fetch(`${base}/controls_sample.json`);
+      if (cRes.ok) {
+        const raw = await cRes.json();
+        const norm = normalizeControlsJson(raw);
+        if (norm.length > 0) {
+          state.controls = [...norm, ...DEFAULT_CONTROL_PROFILES];
+          state.selectedControlId = norm[0].id;
+          state.dataset = norm[0].dataset;
+          initDatasets();
+          initControls();
+          updatePromptPreview();
+          break;
+        }
+      }
+    } catch { /* ignore */ }
+  }
+
+  for (const base of ["/models/cellgemma-e4b-q4", "/models/cellgemma-e4b-raw"]) {
+    try {
+      const kRes = await fetch(`${base}/kg_sentences.json`);
+      if (kRes.ok) {
+        const raw = await kRes.json();
+        if (raw && typeof raw === "object") {
+          state.kgGenes = { ...state.kgGenes, ...raw };
+          initKgDatalist();
+          break;
+        }
+      }
+    } catch { /* ignore */ }
+  }
+}
+
+// ============================================================================
+// VRAM Meter
+// ============================================================================
+function updateVramMeter() {
+  const stats = bridge.getVramStats(state.pleMode);
+  const budget = stats.budgetBytes || 8573157376;
+  const pct = (bytes) => `${Math.min(100, (bytes / budget) * 100).toFixed(2)}%`;
+
+  $("seg-weights").style.width = pct(stats.weightsBytes);
+  $("seg-ple").style.width = pct(stats.pleBytes);
+  $("seg-kv").style.width = pct(stats.kvCacheBytes);
+  $("seg-scratch").style.width = pct(stats.scratchBytes);
+
+  const headroom = Math.max(0, budget - stats.totalAllocatedBytes);
+  $("vram-numbers").textContent = `${formatBytes(stats.totalAllocatedBytes)} / ${formatBytes(budget)} (${formatBytes(headroom)} headroom)`;
+  $("ple-mode-label").textContent = stats.pleMode === "cpu" ? "CPU-offload" : "GPU";
+}
+
+// ============================================================================
+// Molecule Library & SMILES Studio
+// ============================================================================
+function initMoleculeLibrary() {
+  const classes = [...new Set(CURATED_MOLECULES.map((m) => m.targetClass))].sort();
+  const sel = $("mol-class-filter");
+  classes.forEach((cls) => {
+    const opt = document.createElement("option");
+    opt.value = cls;
+    opt.textContent = cls;
+    sel.appendChild(opt);
+  });
+  renderMoleculeList();
+}
+
+function renderMoleculeList() {
+  const q = $("mol-search").value.trim().toLowerCase();
+  const cls = $("mol-class-filter").value;
+  const list = $("mol-list");
+  list.innerHTML = "";
+
+  const filtered = CURATED_MOLECULES.filter((m) => {
+    if (cls && m.targetClass !== cls) return false;
+    if (!q) return true;
+    return (
+      m.name.toLowerCase().includes(q) ||
+      m.moa.toLowerCase().includes(q) ||
+      m.targetClass.toLowerCase().includes(q) ||
+      m.smiles.toLowerCase().includes(q)
+    );
+  });
+
+  $("mol-count-badge").textContent = `${filtered.length} compounds`;
+
+  filtered.forEach((m) => {
+    const item = document.createElement("div");
+    item.className = `mol-item${m.id === state.selectedMolId ? " active" : ""}`;
+    item.innerHTML = `
+      <div>
+        <div class="mol-item-name">${m.name}</div>
+        <div class="mol-item-moa">${m.moa} · ${m.doseRange}</div>
+      </div>
+      <span class="badge">${m.targetClass.split("/")[0].trim()}</span>
+    `;
+    item.addEventListener("click", () => {
+      state.selectedMolId = m.id;
+      $("drug-name-input").value = m.name;
+      $("smiles-input").value = m.smiles;
+      setDoseValue(m.typicalDoseUm, "uM");
+      renderMoleculeList();
+      updateSmilesPreview();
+    });
+    list.appendChild(item);
+  });
+}
+
+function updateSmilesPreview() {
+  const smiles = $("smiles-input").value.trim();
+  const parsed = parseSmiles(smiles);
+  const badge = $("smiles-valid-badge");
+
+  if (parsed.valid) {
+    badge.textContent = "Valid SMILES";
+    badge.className = "badge ok";
+  } else {
+    badge.textContent = "Invalid SMILES";
+    badge.className = "badge err";
+  }
+
+  $("mol-svg-container").innerHTML = renderSmilesSvg(smiles, { width: 340, height: 168 });
+
+  const desc = computeDescriptors(parsed);
+  const grid = $("descriptor-grid");
+  if (!desc) {
+    grid.innerHTML = `<div class="desc-cell"><span>Status</span>${esc(parsed.error || "Invalid")}</div>`;
+    return;
+  }
+
+  grid.innerHTML = `
+    <div class="desc-cell"><span>Formula</span>${desc.formula}</div>
+    <div class="desc-cell"><span>Approx MW</span>${desc.mw} Da</div>
+    <div class="desc-cell"><span>Heavy / Rings</span>${desc.heavyAtoms} / ${desc.rings}</div>
+    <div class="desc-cell"><span>HBD / HBA</span>${desc.hbd} / ${desc.hba}</div>
+    <div class="desc-cell"><span>Aromatic</span>${desc.aromaticAtoms} atoms</div>
+    <div class="desc-cell"><span>Lipinski Ro5</span>${desc.lipinskiOk ? "Pass (0)" : `${desc.lipinskiViolations} viol.`}</div>
+  `;
+}
+
+function setDoseValue(val, unit) {
+  $("dose-number").value = val;
+  $("dose-unit").value = unit;
+  const logVal = Math.max(-3, Math.min(3, Math.log10(Math.max(0.001, val))));
+  $("dose-slider").value = logVal.toFixed(2);
+}
+
+// ============================================================================
+// Multi-Modal Perturbation Stack
+// ============================================================================
+function initKgDatalist() {
+  const dl = $("kg-gene-datalist");
+  dl.innerHTML = "";
+  Object.keys(state.kgGenes)
+    .sort()
+    .forEach((gene) => {
+      const opt = document.createElement("option");
+      opt.value = gene;
+      dl.appendChild(opt);
+    });
+}
+
+function renderPerturbationStack() {
+  const container = $("pert-stack");
+  $("stack-count").textContent = state.perturbations.length;
+  container.innerHTML = "";
+
+  if (state.perturbations.length === 0) {
+    container.innerHTML = `<div class="muted-note">No active perturbations. Add a small molecule, CRISPR knockdown, cytokine, or clinical treatment.</div>`;
+    return;
+  }
+
+  state.perturbations.forEach((p, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "pert-chip";
+    let label = "";
+    if (p.type === "small_molecule") {
+      label = `<strong>${esc(p.drugName)}</strong> @ ${esc(p.concentration)}`;
+    } else if (p.type === "crispr") {
+      label = `<strong>${esc(p.gene)}</strong> knockdown`;
+    } else if (p.type === "cytokine") {
+      label = `<strong>${esc(p.gene)}</strong> cytokine`;
+    } else {
+      label = `<strong>${esc(p.text)}</strong>`;
+    }
+    chip.innerHTML = `
+      <div>
+        <div class="pert-chip-type">${p.type.replace("_", " ")}</div>
+        <div>${label}</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" data-rm="${idx}">×</button>
+    `;
+    chip.querySelector("button").addEventListener("click", () => {
+      state.perturbations.splice(idx, 1);
+      renderPerturbationStack();
+      updatePromptPreview();
+    });
+    container.appendChild(chip);
+  });
+}
+
+// ============================================================================
+// Datasets & Controls
+// ============================================================================
+function initDatasets() {
+  const sel = $("dataset-select");
+  sel.innerHTML = "";
+  DATASETS.forEach((d) => {
+    const opt = document.createElement("option");
+    opt.value = d.id;
+    opt.textContent = `${d.name} (${d.id}) — ${d.modality}`;
+    sel.appendChild(opt);
+  });
+  sel.value = state.dataset;
+  updateDatasetInfo();
+}
+
+function updateDatasetInfo() {
+  const d = DATASETS.find((x) => x.id === state.dataset) || DATASETS[0];
+  $("dataset-badge").textContent = d.id;
+  $("decoder-dataset-label").textContent = d.id;
+  $("dataset-desc").textContent = `${d.cellLine} · ${d.desc}`;
+}
+
+function initControls() {
+  const sel = $("control-select");
+  sel.innerHTML = "";
+  state.controls.forEach((c) => {
+    const opt = document.createElement("option");
+    opt.value = c.id;
+    opt.textContent = `${c.name} (${c.genes.length} genes)${c.placeholder ? " · illustrative, not a measured control" : ""}`;
+    sel.appendChild(opt);
+  });
+  sel.value = state.selectedControlId;
+  renderControlGenes();
+}
+
+function renderControlGenes() {
+  const ctrl = activeControl();
+  if (!ctrl) return;
+  const filter = $("gene-filter-input").value.trim().toUpperCase();
+  const isSource = state.activeControlTab === "source";
+  const list = isSource
+    ? ctrl.genes
+    : ctrl.meanGlobalGenes?.length
+      ? ctrl.meanGlobalGenes
+      : ctrl.genes;
+
+  $("source-count").textContent = ctrl.genes.length;
+  $("mg-count").textContent = (ctrl.meanGlobalGenes?.length || ctrl.genes.length);
+
+  const wrap = $("gene-expr-table-wrap");
+  wrap.innerHTML = "";
+
+  const shown = list
+    .filter((g) => !filter || g.gene.toUpperCase().includes(filter))
+    .slice(0, 60);
+
+  if (shown.length === 0) {
+    wrap.innerHTML = `<div class="muted-note" style="padding:8px">No matching genes. Click "+ Set Gene" to add ${esc(filter || "one")}.</div>`;
+    return;
+  }
+
+  shown.forEach((g) => {
+    const row = document.createElement("div");
+    row.className = "gene-expr-row";
+    row.innerHTML = `
+      <span>${esc(g.gene)}</span>
+      <input type="number" step="0.1" value="${Number(g.expr).toFixed(2)}" />
+    `;
+    row.querySelector("input").addEventListener("change", (ev) => {
+      g.expr = Number(ev.target.value) || 0;
+      list.sort((a, b) => b.expr - a.expr);
+      updatePromptPreview();
+    });
+    wrap.appendChild(row);
+  });
+}
+
+// ============================================================================
+// Prompt Preview & Execution
+// ============================================================================
+function buildExperimentRequest() {
+  const ctrl = activeControl();
+  const sourceGenes = ctrl ? ctrl.genes.filter((g) => g.expr > 0).slice(0, 1000) : [];
+  const meanGlobalGenes =
+    ctrl?.meanGlobalGenes?.length > 0 ? ctrl.meanGlobalGenes.slice(0, 1000) : sourceGenes;
+
+  return {
+    perturbations: state.perturbations,
+    sourceGenes,
+    meanGlobalGenes,
+    rawPrompt: $("raw-prompt-override").checked ? $("prompt-preview").value : undefined,
+  };
+}
+
+function updatePromptPreview() {
+  if ($("raw-prompt-override").checked) return;
+  const req = buildExperimentRequest();
+  const res = bridge.buildPrompt(req);
+  $("prompt-preview").value = res.prompt;
+  $("prompt-tokens").textContent = res.tokenCount;
+}
+
+function getGenConfig() {
+  return {
+    temperature: parseFloat($("lever-temp").value),
+    topP: parseFloat($("lever-topp").value),
+    topK: parseInt($("lever-topk").value, 10),
+    maxNewTokens: parseInt($("lever-maxtok").value, 10),
+    seed: parseInt($("lever-seed").value, 10) || 42,
+  };
+}
+
+function getControlExprMap() {
+  const map = {};
+  const ctrl = activeControl();
+  if (ctrl) {
+    ctrl.genes.forEach((g) => {
+      map[g.gene] = g.expr;
+    });
+  }
+  return map;
+}
+
+async function runSingleExperiment(customLabel = null, customRequest = null) {
+  if (!bridge.modelLoaded) {
+    $("run-status-line").textContent =
+      "Model not loaded yet — load /models/cellgemma-e4b-q4/manifest.json or pick a local folder above.";
+    $("run-status-line").style.color = "var(--warn)";
+    return;
+  }
+
+  state.isRunning = true;
+  $("btn-run").disabled = true;
+  $("btn-abort").disabled = false;
+  $("run-status-line").style.color = "var(--accent)";
+  $("run-status-line").textContent = "Prefilling prompt on WebGPU...";
+
+  $("deg-feed").innerHTML = "";
+  $("raw-stream-box").textContent = "";
+  $("tel-tokens").textContent = "0";
+  $("tel-up").textContent = "0";
+  $("tel-down").textContent = "0";
+
+  const req = customRequest || buildExperimentRequest();
+  const cfg = getGenConfig();
+  let upCount = 0;
+  let downCount = 0;
+
+  try {
+    const result = await bridge.generate(req, cfg, {
+      onPrefillProgress: (done, total) => {
+        $("run-status-line").textContent = `Prefill: ${done}/${total} tokens...`;
+      },
+      onToken: (ev) => {
+        $("raw-stream-box").textContent += ev.text;
+        $("tel-tokens").textContent = ev.step;
+        if (ev.prefillTokPerSec) {
+          $("tel-prefill").textContent = `${ev.prefillTokPerSec.toFixed(1)} t/s`;
+        }
+        if (ev.decodeTokPerSec) {
+          $("tel-decode").textContent = `${ev.decodeTokPerSec.toFixed(1)} t/s`;
+        }
+        $("run-status-line").textContent = `Decoding token ${ev.step}...`;
+      },
+      onDeg: (deg) => {
+        const pill = document.createElement("span");
+        pill.className = `deg-pill ${deg.sign === "+" ? "up" : "down"}`;
+        pill.textContent = `${deg.sign}${deg.gene}`;
+        $("deg-feed").appendChild(pill);
+        if (deg.sign === "+") upCount++;
+        else downCount++;
+        $("tel-up").textContent = upCount;
+        $("tel-down").textContent = downCount;
+      },
+    });
+
+    const controlExpr = getControlExprMap();
+    const control = activeControl();
+    const decoded = !control?.placeholder && control?.dataset === state.dataset && control?.meanGlobalGenes?.length
+      ? bridge.decodeExpression(state.dataset, result.upGenes || [], result.downGenes || [], controlExpr)
+      : [];
+
+    const runRecord = {
+      id: `run_${Date.now()}`,
+      label: customLabel || summarizePerturbations(req.perturbations),
+      dataset: state.dataset,
+      timestamp: new Date().toLocaleTimeString(),
+      result,
+      decoded,
+    };
+
+    state.history.unshift(runRecord);
+    state.activeRunId = runRecord.id;
+    if (!state.compareRunAId) state.compareRunAId = runRecord.id;
+    else if (!state.compareRunBId) state.compareRunBId = runRecord.id;
+
+    displayRun(runRecord);
+    renderHistory();
+    $("run-status-line").style.color = "var(--up)";
+    $("run-status-line").textContent = `Completed (${result.stoppedReason}) · ${result.decodeTokPerSec?.toFixed(1) || "—"} tok/s`;
+  } catch (err) {
+    $("run-status-line").style.color = "var(--down)";
+    $("run-status-line").textContent = `Error: ${err.message}`;
+  } finally {
+    state.isRunning = false;
+    $("btn-run").disabled = false;
+    $("btn-abort").disabled = true;
+
+    if (state.queue.length > 0) {
+      const next = state.queue.shift();
+      await runSingleExperiment(next.label, next.request);
+    }
+  }
+}
+
+function summarizePerturbations(perts) {
+  if (!perts || perts.length === 0) return "Unperturbed";
+  return perts
+    .map((p) =>
+      p.type === "small_molecule"
+        ? `${esc(p.drugName)} ${esc(p.concentration)}`
+        : p.type === "crispr"
+          ? `${esc(p.gene)} KD`
+          : p.type === "cytokine"
+            ? `${esc(p.gene)}`
+            : p.text
+    )
+    .join(" + ");
+}
+
+function displayRun(run) {
+  if (!run) return;
+  const r = run.result;
+  $("tel-prefill").textContent = r.prefillTokPerSec ? `${r.prefillTokPerSec.toFixed(1)} t/s` : "—";
+  $("tel-decode").textContent = r.decodeTokPerSec ? `${r.decodeTokPerSec.toFixed(1)} t/s` : "—";
+  $("tel-tokens").textContent = r.tokenCount ?? 0;
+  $("tel-up").textContent = r.upGenes?.length ?? 0;
+  $("tel-down").textContent = r.downGenes?.length ?? 0;
+
+  $("btn-export-json").disabled = false;
+  $("btn-export-csv").disabled = false;
+
+  renderDegTable(run.decoded);
+  renderActiveChart();
+}
+
+function renderDegTable(decoded) {
+  const tbody = $("deg-table-body");
+  const filter = $("deg-table-filter").value.trim().toUpperCase();
+  const rows = (decoded || []).filter((d) => !filter || d.gene.toUpperCase().includes(filter));
+
+  if (rows.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">No continuous estimates. A matched control and mean-shift reference are required.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows
+    .map((d) => {
+      const lfc = Number(d.predictedLfc ?? 0);
+      const cls = d.sign === "+" ? "lfc-up" : "lfc-down";
+      return `<tr>
+        <td>#${esc(d.rank)}</td>
+        <td class="${cls}">${esc(d.sign)}${esc(d.gene)}</td>
+        <td>${Number(d.baselineExpr).toFixed(3)}</td>
+        <td>${Number(d.predictedExpr).toFixed(3)}</td>
+        <td class="${cls}">${lfc >= 0 ? "+" : ""}${lfc.toFixed(3)}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function renderActiveChart() {
+  const box = $("chart-box");
+  const activeRun = state.history.find((h) => h.id === state.activeRunId);
+  if (state.activeChart === "volcano") {
+    renderVolcanoScatter(box, activeRun?.decoded || [], $("chart-tooltip"));
+  } else if (state.activeChart === "bars") {
+    renderDivergingBarChart(box, activeRun?.decoded || [], 10);
+  } else {
+    const runA = state.history.find((h) => h.id === state.compareRunAId);
+    const runB = state.history.find((h) => h.id === state.compareRunBId);
+    renderRunComparison(box, runA, runB);
+  }
+}
+
+function renderHistory() {
+  const list = $("history-list");
+  $("history-count").textContent = state.history.length + state.queue.length;
+  list.innerHTML = "";
+
+  state.queue.forEach((q) => {
+    const item = document.createElement("div");
+    item.className = "history-item";
+    item.innerHTML = `<span>[Queued] ${esc(q.label)}</span><span class="badge">Pending</span>`;
+    list.appendChild(item);
+  });
+
+  state.history.forEach((run) => {
+    const item = document.createElement("div");
+    item.className = `history-item${run.id === state.activeRunId ? " active" : ""}`;
+    item.innerHTML = `
+      <div style="cursor:pointer;flex:1" data-select="${run.id}">
+        <strong>${esc(run.label)}</strong>
+        <div class="muted-note">${run.dataset} · ${run.timestamp} · +${run.result.upGenes.length}/-${run.result.downGenes.length}</div>
+      </div>
+      <div class="history-checks">
+        <label><input type="radio" name="cmpA" ${state.compareRunAId === run.id ? "checked" : ""} /> A</label>
+        <label><input type="radio" name="cmpB" ${state.compareRunBId === run.id ? "checked" : ""} /> B</label>
+      </div>
+    `;
+    item.querySelector("[data-select]").addEventListener("click", () => {
+      state.activeRunId = run.id;
+      displayRun(run);
+      renderHistory();
+    });
+    const radios = item.querySelectorAll("input[type=radio]");
+    radios[0].addEventListener("change", () => {
+      state.compareRunAId = run.id;
+      renderActiveChart();
+    });
+    radios[1].addEventListener("change", () => {
+      state.compareRunBId = run.id;
+      renderActiveChart();
+    });
+    list.appendChild(item);
+  });
+}
+
+// ============================================================================
+// Event Wiring
+// ============================================================================
+function wireEvents() {
+  $("btn-toggle-loader").addEventListener("click", () => {
+    const p = $("loader-panel");
+    p.hidden = !p.hidden;
+  });
+
+  const onProgress = (prog) => {
+    $("load-progress-wrap").hidden = false;
+    const pct = prog.bytesTotal ? Math.round((prog.bytesLoaded / prog.bytesTotal) * 100) : 0;
+    $("load-progress-fill").style.width = `${pct}%`;
+    $("load-progress-pct").textContent = `${pct}%`;
+    $("load-progress-label").textContent =
+      prog.phase === "shard"
+        ? `Shard ${prog.shardIndex}/${prog.totalShards}: ${prog.shardFile}`
+        : `Phase: ${prog.phase}`;
+    if (prog.vram) updateVramMeter();
+  };
+
+  $("btn-load-url").addEventListener("click", async () => {
+    const url = $("manifest-url").value.trim();
+    const btn = $("btn-load-url");
+    btn.disabled = true;
+    try {
+      $("pill-model").textContent = "Model: loading...";
+      $("pill-model").className = "status-pill warn";
+      await bridge.loadFromUrl(url, { pleMode: state.pleMode, onProgress });
+      try {
+        const assetBase = new URL(".", new URL(url, location.href));
+        const res = await fetch(new URL("controls_sample.json", assetBase));
+        if (res.ok) {
+          const controls = normalizeControlsJson(await res.json());
+          for (const ctrl of controls) {
+            if (!/^upstream_(tahoe|k562)_0$/.test(ctrl.id)) continue;
+            const r = await fetch(new URL(`decoders/${ctrl.dataset}/mean_delta_global.json`, assetBase));
+            if (!r.ok) continue;
+            const deltas = new Map(Object.entries(await r.json()).map(([g,v])=>[g.toUpperCase(), Number(v)]));
+            ctrl.meanGlobalGenes = ctrl.genes
+              .map(({gene,expr})=>({gene,expr:Math.max(0,expr+(deltas.get(gene.toUpperCase())||0))}))
+              .filter(g=>g.expr>0).sort((a,b)=>b.expr-a.expr).slice(0,1000);
+          }
+          const tahoe = controls.find(c => c.id === "upstream_tahoe_0" && c.meanGlobalGenes.length);
+          if (tahoe) {
+            state.controls = [...controls, ...DEFAULT_CONTROL_PROFILES];
+            state.selectedControlId = tahoe.id;
+            state.dataset = tahoe.dataset;
+            initDatasets();
+            initControls();
+            updatePromptPreview();
+          }
+        }
+      } catch (err) {
+        console.warn("Could not load reference profiles; illustrative controls remain available.", err);
+      }
+      $("pill-model").textContent = "Model: loaded";
+      $("pill-model").className = "status-pill ok";
+      updateVramMeter();
+    } catch (err) {
+      $("pill-model").textContent = "Model: error";
+      $("pill-model").className = "status-pill err";
+      $("auto-detect-note").textContent = err?.message || String(err);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("folder-picker").addEventListener("change", async (ev) => {
+    const files = Array.from(ev.target.files || []);
+    if (files.length === 0) return;
+    try {
+      $("pill-model").textContent = "Model: loading...";
+      await bridge.loadFromFiles(files, { pleMode: state.pleMode, onProgress });
+      $("pill-model").textContent = "Model: loaded (local)";
+      $("pill-model").className = "status-pill ok";
+      updateVramMeter();
+    } catch (err) {
+      $("pill-model").textContent = "Model: error";
+      $("pill-model").className = "status-pill err";
+      $("auto-detect-note").textContent = err.message;
+    }
+  });
+
+  $("btn-fs-picker").addEventListener("click", async () => {
+    if (!window.showDirectoryPicker) {
+      $("auto-detect-note").textContent = "File System Access API not supported in this browser; use folder input.";
+      return;
+    }
+    try {
+      const dirHandle = await window.showDirectoryPicker();
+      const files = [];
+      async function walk(handle, prefix = "") {
+        for await (const [name, entry] of handle.entries()) {
+          if (entry.kind === "file") {
+            const f = await entry.getFile();
+            Object.defineProperty(f, "webkitRelativePath", { value: prefix + name });
+            files.push(f);
+          } else if (entry.kind === "directory") {
+            await walk(entry, `${prefix}${name}/`);
+          }
+        }
+      }
+      await walk(dirHandle);
+      await bridge.loadFromFiles(files, { pleMode: state.pleMode, onProgress });
+      $("pill-model").textContent = "Model: loaded (FS)";
+      $("pill-model").className = "status-pill ok";
+      updateVramMeter();
+    } catch (err) {
+      $("auto-detect-note").textContent = err.message;
+    }
+  });
+
+  $("mol-search").addEventListener("input", renderMoleculeList);
+  $("mol-class-filter").addEventListener("change", renderMoleculeList);
+  $("smiles-input").addEventListener("input", updateSmilesPreview);
+
+  $("dose-slider").addEventListener("input", (ev) => {
+    const val = Math.pow(10, parseFloat(ev.target.value));
+    $("dose-number").value = val < 0.1 ? val.toFixed(3) : val < 10 ? val.toFixed(2) : val.toFixed(1);
+  });
+  $("dose-number").addEventListener("input", (ev) => {
+    const v = parseFloat(ev.target.value);
+    if (v > 0) $("dose-slider").value = Math.max(-3, Math.min(3, Math.log10(v))).toFixed(2);
+  });
+
+  $("btn-add-sm").addEventListener("click", () => {
+    const drugName = $("drug-name-input").value.trim() || "Custom Compound";
+    const smiles = $("smiles-input").value.trim();
+    const dose = `${$("dose-number").value} ${$("dose-unit").value}`;
+    state.perturbations.push({ type: "small_molecule", drugName, smiles, concentration: dose });
+    renderPerturbationStack();
+    updatePromptPreview();
+  });
+
+  $("btn-dose-sweep").addEventListener("click", () => {
+    const drugName = $("drug-name-input").value.trim() || "Compound";
+    const smiles = $("smiles-input").value.trim();
+    const unit = $("dose-unit").value;
+    const doses = [0.01, 0.1, 1.0, 10.0];
+    doses.forEach((d) => {
+      const p = [{ type: "small_molecule", drugName, smiles, concentration: `${d} ${unit}` }];
+      const ctrl = activeControl();
+      const sourceGenes = ctrl ? ctrl.genes.filter((g) => g.expr > 0).slice(0, 1000) : [];
+      state.queue.push({
+        label: `${drugName} ${d} ${unit}`,
+        request: { perturbations: p, sourceGenes, meanGlobalGenes: sourceGenes },
+      });
+    });
+    renderHistory();
+    if (!state.isRunning && state.queue.length > 0) {
+      const first = state.queue.shift();
+      runSingleExperiment(first.label, first.request);
+    }
+  });
+
+  // Modal tabs (CRISPR / Cytokine / Clinical)
+  $("modal-tabs").querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("modal-tabs").querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const m = btn.dataset.modal;
+      $("pane-crispr").hidden = m !== "crispr";
+      $("pane-cytokine").hidden = m !== "cytokine";
+      $("pane-clinical").hidden = m !== "clinical";
+    });
+  });
+
+  $("btn-add-crispr").addEventListener("click", () => {
+    const gene = $("crispr-gene-input").value.trim().toUpperCase();
+    if (!gene) return;
+    state.perturbations.push({ type: "crispr", gene, kgSentence: state.kgGenes[gene] || gene });
+    $("crispr-gene-input").value = "";
+    renderPerturbationStack();
+    updatePromptPreview();
+  });
+
+  $("btn-add-cytokine").addEventListener("click", () => {
+    const gene = $("cytokine-gene-input").value.trim().toUpperCase();
+    if (!gene) return;
+    state.perturbations.push({ type: "cytokine", gene, kgSentence: state.kgGenes[gene] || "" });
+    $("cytokine-gene-input").value = "";
+    renderPerturbationStack();
+    updatePromptPreview();
+  });
+
+  $("btn-add-clinical").addEventListener("click", () => {
+    const text = $("clinical-text-input").value.trim();
+    if (!text) return;
+    state.perturbations.push({ type: "clinical", text });
+    $("clinical-text-input").value = "";
+    renderPerturbationStack();
+    updatePromptPreview();
+  });
+
+  $("btn-clear-stack").addEventListener("click", () => {
+    state.perturbations = [];
+    renderPerturbationStack();
+    updatePromptPreview();
+  });
+
+  $("dataset-select").addEventListener("change", (ev) => {
+    state.dataset = ev.target.value;
+    updateDatasetInfo();
+  });
+
+  $("control-select").addEventListener("change", (ev) => {
+    state.selectedControlId = ev.target.value;
+    renderControlGenes();
+    updatePromptPreview();
+  });
+
+  $("control-upload").addEventListener("change", async (ev) => {
+    const file = ev.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const ctrl = parseCustomControlFile(file.name, text);
+      state.controls.unshift(ctrl);
+      state.selectedControlId = ctrl.id;
+      initControls();
+      updatePromptPreview();
+    } catch (err) {
+      $("run-status-line").textContent = `Control upload error: ${err.message}`;
+    }
+  });
+
+  $("control-tabs").querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("control-tabs").querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.activeControlTab = btn.dataset.ctab;
+      renderControlGenes();
+    });
+  });
+
+  $("gene-filter-input").addEventListener("input", renderControlGenes);
+  $("btn-add-gene-expr").addEventListener("click", () => {
+    const gene = $("gene-filter-input").value.trim().toUpperCase();
+    const ctrl = activeControl();
+    if (!gene || !ctrl) return;
+    if (!ctrl.genes.some((g) => g.gene === gene)) {
+      ctrl.genes.unshift({ gene, expr: 3.5 });
+      renderControlGenes();
+      updatePromptPreview();
+    }
+  });
+
+  // Levers
+  $("lever-temp").addEventListener("input", (e) => ($("val-temp").textContent = Number(e.target.value).toFixed(2)));
+  $("lever-topp").addEventListener("input", (e) => ($("val-topp").textContent = Number(e.target.value).toFixed(2)));
+  $("lever-topk").addEventListener("input", (e) => ($("val-topk").textContent = e.target.value));
+  $("lever-maxtok").addEventListener("input", (e) => ($("val-maxtok").textContent = e.target.value));
+  $("btn-rand-seed").addEventListener("click", () => {
+    $("lever-seed").value = Math.floor(Math.random() * 1_000_000);
+  });
+
+  $("ple-toggle").addEventListener("change", async (ev) => {
+    state.pleMode = ev.target.value;
+    await bridge.setPleMode(state.pleMode);
+    updateVramMeter();
+  });
+
+  $("raw-prompt-override").addEventListener("change", (ev) => {
+    $("prompt-preview").readOnly = !ev.target.checked;
+    if (!ev.target.checked) updatePromptPreview();
+  });
+
+  $("btn-run").addEventListener("click", () => runSingleExperiment());
+  $("btn-abort").addEventListener("click", () => bridge.abort());
+
+  $("toggle-raw-stream").addEventListener("change", (ev) => {
+    $("raw-stream-box").hidden = !ev.target.checked;
+  });
+
+  $("chart-tabs").querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("chart-tabs").querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.activeChart = btn.dataset.chart;
+      renderActiveChart();
+    });
+  });
+
+  $("deg-table-filter").addEventListener("input", () => {
+    const activeRun = state.history.find((h) => h.id === state.activeRunId);
+    if (activeRun) renderDegTable(activeRun.decoded);
+  });
+
+  $("btn-clear-history").addEventListener("click", () => {
+    state.history = [];
+    state.queue = [];
+    state.activeRunId = null;
+    renderHistory();
+    renderActiveChart();
+  });
+
+  $("btn-export-json").addEventListener("click", () => {
+    const run = state.history.find((h) => h.id === state.activeRunId);
+    if (!run) return;
+    downloadBlob(`${run.id}.json`, JSON.stringify(run, null, 2), "application/json");
+  });
+
+  $("btn-export-csv").addEventListener("click", () => {
+    const run = state.history.find((h) => h.id === state.activeRunId);
+    if (!run) return;
+    const lines = ["rank,sign,gene,baseline_expr,predicted_expr,predicted_lfc"];
+    run.decoded.forEach((d) => {
+      lines.push(`${esc(d.rank)},${esc(d.sign)},${esc(d.gene)},${d.baselineExpr},${d.predictedExpr},${d.predictedLfc}`);
+    });
+    downloadBlob(`${run.id}.csv`, lines.join("\n"), "text/csv");
+  });
+}
+
+function downloadBlob(filename, content, type) {
+  const blob = new Blob([content], { type });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+initApp();

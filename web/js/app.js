@@ -20,6 +20,8 @@ import { communityAvailable, shareRun } from "./community-share.js";
 const bridge = new WasmBridge();
 const LOCAL_MODEL = "/models/cellgemma-e4b-q4/manifest.json";
 const HOSTED_MODEL = "https://huggingface.co/lhemerly/cellgemma-e4b-q4-webgpu/resolve/main/manifest.json";
+const BASIC_AMOUNTS = {panobinostat:[0.05,0.5,1],vorinostat:[0.1,1,5],trametinib:[0.01,0.1,0.5]};
+const AMOUNT_LABEL = ["a little","a middle amount","more"];
 const isPublicDemo = ["lhemerly.github.io","cellgemma-workbench.lhemerly.chatgpt.site"].includes(location.hostname);
 const PRECISIONS = {
   q4: { label: "Q4", local: LOCAL_MODEL, pleMode: "cpu", budgetGiB: 8 },
@@ -49,6 +51,8 @@ const state = {
   pleMode: "cpu",
   loadingModel: false,
   trustedCheckpoint: false,
+  basicLoading: false,
+  browserGpuReady: false,
   communityConnected: false,
   activeChart: "volcano",
   isRunning: false,
@@ -96,6 +100,7 @@ async function initApp() {
 
   const diag = await bridge.init();
   updateDiagnosticsUi(diag);
+  state.browserGpuReady = Boolean(diag.adapter?.supported && diag.wasmAvailable);
   communityAvailable().then(connected => {
     state.communityConnected = connected;
     const run = state.history.find(x => x.id === state.activeRunId);
@@ -125,6 +130,7 @@ function setLoading(loading) {
   state.loadingModel = loading;
   for (const id of ["btn-load-url","btn-fs-picker","folder-picker","precision-select","btn-run"]) $(id).disabled = loading;
   $("ple-toggle").disabled = loading || state.precision === "bf16";
+  $("basic-run").disabled = loading || state.isRunning;
 }
 function canLoad() {
   return !state.loadingModel && !state.isRunning;
@@ -501,9 +507,8 @@ function getGenConfig() {
   };
 }
 
-function getControlExprMap() {
+function getControlExprMap(ctrl = activeControl()) {
   const map = {};
-  const ctrl = activeControl();
   if (ctrl) {
     ctrl.genes.forEach((g) => {
       map[g.gene] = g.expr;
@@ -512,7 +517,40 @@ function getControlExprMap() {
   return map;
 }
 
-async function runSingleExperiment(customLabel = null, customRequest = null) {
+function basicSelection() {
+  const mol = CURATED_MOLECULES.find(x => x.id === $("basic-substance").value);
+  const index = Number(document.querySelector('[name="basic-amount"]:checked')?.value ?? 1);
+  return {mol, index, amount: BASIC_AMOUNTS[mol.id][index]};
+}
+
+function showBasicQuestion() {
+  const {mol,index,amount} = basicSelection();
+  $("basic-question").textContent = "What might change in these cells if we add " +
+    AMOUNT_LABEL[index] + " of " + mol.name.split(" (")[0] + "?";
+  $("basic-amount-hint").textContent = "In the simulation: " + amount + " µM. This is an amount in a lab dish.";
+}
+
+function basicControl() {
+  return state.controls.find(x => x.id === "upstream_tahoe_0" && x.dataset === "tahoe" && !x.placeholder &&
+    x.cellType === "A549" && x.meanGlobalGenes?.length);
+}
+
+function showBasicResult(run) {
+  const box = $("basic-result");
+  if (!run) {box.textContent = "Your prediction will appear here after you run the experiment."; return;}
+  const r = run.result;
+  const decoded = run.decoded || [];
+  const comparable = decoded.filter(x => Number.isFinite(x.predictedLfc) && x.predictedLfc !== 0);
+  const up = [...new Set(comparable.filter(x => x.predictedLfc > 0).map(x => x.gene))];
+  const down = [...new Set(comparable.filter(x => x.predictedLfc < 0).map(x => x.gene))];
+  box.textContent = r.stoppedReason !== "eos" ? "This experiment stopped before the prediction finished. Try it again for a complete result." :
+    !comparable.length ? "The model returned a gene signature. Switch to Advanced to see its details." :
+    "Compared with the cells’ starting state, the model predicted more activity for genes such as " +
+    (up.slice(0,3).join(", ") || "none in this result") + ", and less activity for genes such as " +
+    (down.slice(0,3).join(", ") || "none in this result") + ". Gene activity is not the same as cells growing or dying.";
+}
+
+async function runSingleExperiment(customLabel = null, customRequest = null, guidedControl = null) {
   if (state.loadingModel || state.isRunning) return;
   if (!bridge.modelLoaded) {
     $("run-status-line").textContent =
@@ -524,6 +562,9 @@ async function runSingleExperiment(customLabel = null, customRequest = null) {
   state.isRunning = true;
   $("btn-run").disabled = true;
   $("btn-abort").disabled = false;
+  $("basic-run").disabled = true;
+  $("basic-stop").disabled = false;
+  if (guidedControl) $("basic-status").textContent = "The model is reading your experiment. This can take a few minutes.";
   $("run-status-line").style.color = "var(--accent)";
   $("run-status-line").textContent = "Prefilling prompt on WebGPU...";
 
@@ -534,7 +575,7 @@ async function runSingleExperiment(customLabel = null, customRequest = null) {
   $("tel-down").textContent = "0";
 
   const req = customRequest || buildExperimentRequest();
-  const cfg = getGenConfig();
+  const cfg = guidedControl ? {temperature:0,topP:1,topK:1,maxNewTokens:8192,seed:42} : getGenConfig();
   let upCount = 0;
   let downCount = 0;
 
@@ -566,20 +607,21 @@ async function runSingleExperiment(customLabel = null, customRequest = null) {
       },
     });
 
-    const controlExpr = getControlExprMap();
-    const control = activeControl();
-    const decoded = !control?.placeholder && control?.dataset === state.dataset && control?.meanGlobalGenes?.length
-      ? bridge.decodeExpression(state.dataset, result.upGenes || [], result.downGenes || [], controlExpr)
+    const control = guidedControl || activeControl();
+    const dataset = guidedControl ? "tahoe" : state.dataset;
+    const controlExpr = getControlExprMap(control);
+    const decoded = !control?.placeholder && control?.dataset === dataset && control?.meanGlobalGenes?.length
+      ? bridge.decodeExpression(dataset, result.upGenes || [], result.downGenes || [], controlExpr)
       : [];
 
     const runRecord = {
       id: `run_${Date.now()}`,
       label: customLabel || summarizePerturbations(req.perturbations),
-      dataset: state.dataset,
+      dataset,
       timestamp: new Date().toLocaleTimeString(),
       result,
       decoded,
-      community: shareCard({request:req,result,control,precision:state.precision,trustedCheckpoint:state.trustedCheckpoint}),
+      community: shareCard({request:req,result,control,precision:guidedControl ? "q4" : state.precision,trustedCheckpoint:state.trustedCheckpoint}),
     };
 
     state.history.unshift(runRecord);
@@ -589,17 +631,21 @@ async function runSingleExperiment(customLabel = null, customRequest = null) {
 
     displayRun(runRecord);
     renderHistory();
+    if (guidedControl) $("basic-status").textContent = result.stoppedReason === "eos" ? "Prediction ready. See what the model predicted below." : "This prediction did not finish.";
     $("run-status-line").style.color = "var(--up)";
     $("run-status-line").textContent = `Completed (${result.stoppedReason}) · ${result.decodeTokPerSec?.toFixed(1) || "—"} tok/s`;
   } catch (err) {
     $("run-status-line").style.color = "var(--down)";
     $("run-status-line").textContent = `Error: ${err.message}`;
+    if (guidedControl) $("basic-status").textContent = "The experiment couldn’t finish on this device. Try again or open Advanced for the error details.";
   } finally {
     state.isRunning = false;
     $("btn-run").disabled = false;
     $("btn-abort").disabled = true;
+    $("basic-run").disabled = false;
+    $("basic-stop").disabled = true;
 
-    if (state.queue.length > 0) {
+    if (!guidedControl && state.queue.length > 0) {
       const next = state.queue.shift();
       await runSingleExperiment(next.label, next.request);
     }
@@ -624,6 +670,7 @@ function summarizePerturbations(perts) {
 function displayRun(run) {
   if (!run) return;
   const r = run.result;
+  showBasicResult(run);
   $("tel-prefill").textContent = r.prefillTokPerSec ? `${r.prefillTokPerSec.toFixed(1)} t/s` : "—";
   $("tel-decode").textContent = r.decodeTokPerSec ? `${r.decodeTokPerSec.toFixed(1)} t/s` : "—";
   $("tel-tokens").textContent = r.tokenCount ?? 0;
@@ -730,6 +777,28 @@ function renderHistory() {
 // Event Wiring
 // ============================================================================
 function wireEvents() {
+  showBasicQuestion();
+  $("basic-substance").addEventListener("change",showBasicQuestion);
+  for (const el of document.querySelectorAll('[name="basic-amount"]')) el.addEventListener("change",showBasicQuestion);
+  $("basic-stop").addEventListener("click", () => $("btn-abort").click());
+  $("basic-run").addEventListener("click", () => {
+    if (!canLoad()) return;
+    if (!state.browserGpuReady) {$("basic-status").textContent = "This browser can’t run the model on this device. Try a WebGPU-capable desktop browser."; return;}
+    const control = basicControl();
+    if (!bridge.modelLoaded || !state.trustedCheckpoint || !control) {
+      state.basicLoading = true;
+      applyPrecision("q4");
+      $("manifest-url").value = HOSTED_MODEL;
+      $("basic-status").textContent = "Downloading the model to this device (about 4.2 GB).";
+      $("btn-load-url").click();
+      return;
+    }
+    const {mol,amount} = basicSelection();
+    $("basic-result").textContent = "Waiting for the prediction…";
+    const request={perturbations:[{type:"small_molecule",drugName:mol.name,smiles:mol.smiles,concentration:amount+" uM"}],
+      sourceGenes:control.genes.filter(g=>g.expr>0).slice(0,1000),meanGlobalGenes:control.meanGlobalGenes.slice(0,1000)};
+    runSingleExperiment(esc(mol.name)+" · "+amount+" µM · A549",request,control);
+  });
   $("btn-toggle-loader").addEventListener("click", () => {
     const p = $("loader-panel");
     p.hidden = !p.hidden;
@@ -740,6 +809,7 @@ function wireEvents() {
     const pct = prog.bytesTotal ? Math.round((prog.bytesLoaded / prog.bytesTotal) * 100) : 0;
     $("load-progress-fill").style.width = `${pct}%`;
     $("load-progress-pct").textContent = `${pct}%`;
+    if (state.basicLoading) $("basic-status").textContent = pct >= 100 ? "Getting the model ready…" : "Downloading to this device: " + pct + "%.";
     $("load-progress-label").textContent =
       prog.phase === "shard"
         ? `Shard ${prog.shardIndex}/${prog.totalShards}: ${prog.shardFile}`
@@ -796,6 +866,11 @@ function wireEvents() {
       $("pill-model").className = "status-pill err";
       $("auto-detect-note").textContent = err?.message || String(err);
     } finally {
+      if(state.basicLoading){
+        const ready=bridge.modelLoaded&&state.trustedCheckpoint&&basicControl();
+        $("basic-status").textContent=ready ? "Model ready. Choose Run experiment to see the prediction." : "Couldn’t get the model and example cells ready. Try again or open Model setup for details.";
+        state.basicLoading=false;
+      }
       setLoading(false);
     }
   });
@@ -1044,6 +1119,7 @@ function wireEvents() {
     state.history = [];
     state.queue = [];
     state.activeRunId = null;
+    showBasicResult(null);
     if ($("btn-share-community")) $("btn-share-community").disabled = true;
     if ($("share-community-status")) $("share-community-status").replaceChildren();
     renderHistory();

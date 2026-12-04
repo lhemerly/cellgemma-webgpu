@@ -22,22 +22,22 @@
     <nav class="lab-nav" aria-label="Main navigation">
       <a href="./index.html" aria-current="page">Lab</a>
       <a href="./community.html">Community</a>
-      <a href="./agent.html">Agent</a>
+      <a class="advanced-only" href="./agent.html">Agent</a>
     </nav>
     <div class="topbar-status">
-      <div class="status-pill" id="pill-webgpu">WebGPU: probing...</div>
-      <div class="status-pill" id="pill-wasm">Wasm: loading...</div>
-      <div class="status-pill" id="pill-model">Model: not loaded</div>
-      <button class="btn btn-secondary btn-sm" id="btn-toggle-loader" aria-controls="loader-panel" aria-expanded="false">Model &amp; GPU Setup</button>
+      <div class="status-pill advanced-only" id="pill-webgpu">WebGPU: probing...</div>
+      <div class="status-pill advanced-only" id="pill-wasm">Wasm: loading...</div>
+      <div class="status-pill advanced-only" id="pill-model">Model: not loaded</div>
+      <button class="btn btn-secondary btn-sm" id="btn-toggle-loader" aria-controls="loader-panel" aria-expanded="false"><span class="basic-only">Model setup</span><span class="advanced-only">Model &amp; GPU Setup</span></button>
     </div>
   </header>
 
   <section class="lab-hero" aria-labelledby="hero-heading">
     <div class="hero-inner">
       <div class="hero-copy">
-        <p class="eyebrow">The perturbation lab <span aria-hidden="true">✦</span></p>
-        <h1 id="hero-heading">The Alchemy Bench</h1>
-        <p class="hero-description">Pick a reagent, set a cell baseline, and watch CellGemma predict changes in gene expression.</p>
+        <p class="eyebrow">A place to explore cells <span aria-hidden="true">✦</span></p>
+        <h1 id="hero-heading">CellGemma Lab</h1>
+        <p class="hero-description">Ask what might change inside a cell when you add a substance.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#workbench">Start an experiment <span aria-hidden="true">↓</span></a>
           <fieldset class="view-switch">
@@ -46,12 +46,12 @@
             <label><input type="radio" name="view-mode" value="advanced" /><span>Advanced</span></label>
           </fieldset>
         </div>
-        <p class="view-hint"><span class="basic-only">The essentials, organized in three steps.</span><span class="advanced-only">All controls, telemetry, and detailed outputs.</span></p>
+        <p class="view-hint"><span class="basic-only">Start with a simple question. We’ll walk you through each choice.</span><span class="advanced-only">All controls, telemetry, and detailed outputs.</span></p>
       </div>
-      <img class="hero-art" src="./art/alchemy-bench.svg" alt="" width="568" height="276" decoding="async" />
+      <img class="hero-art" src="./art/cellgemma-workbench.svg" alt="" width="568" height="276" decoding="async" />
     </div>
   </section>
-  <aside class="research-note">
+  <aside class="research-note advanced-only">
     <strong>Research preview only.</strong> This model predicts changes in gene expression under experimental conditions. It does not predict whether a treatment will help a patient. Do not enter patient information or use results to make medical decisions.
   </aside>
 
@@ -125,10 +125,50 @@
     </div>
   </section>
 
-  <!-- Main 3-Column Workbench -->
-  <main class="workbench" id="workbench" tabindex="-1">
+  <main id="workbench" tabindex="-1">
+  <section class="guided basic-only" aria-labelledby="guided-heading">
+    <div class="card guided-intro">
+      <p class="eyebrow">TRY A QUESTION</p>
+      <h2 id="guided-heading">What might change in these cells?</h2>
+      <p>Genes are like instructions a cell can read more or less often. Pick one substance and see which instructions the model thinks might change.</p>
+    </div>
+    <div class="guided-steps">
+      <section class="card"><h3><span class="stage-number" aria-hidden="true">01</span> Start with some cells</h3>
+        <p><strong>Lung cancer cells from a lab</strong> <span class="guided-tag">A549</span></p>
+        <p class="guided-hint">These are published research cells, not a person’s sample. Keep the same cells when comparing two experiments.</p>
+      </section>
+      <section class="card"><h3><span class="stage-number" aria-hidden="true">02</span> Pick one substance</h3>
+        <label for="basic-substance">What would you like to add?</label>
+        <select id="basic-substance">
+          <option value="panobinostat">Panobinostat</option>
+          <option value="vorinostat">Vorinostat</option>
+          <option value="trametinib">Trametinib</option>
+        </select>
+        <p class="guided-hint">Pick any of these examples to get started. You don’t need to know how the substance works to ask the question.</p>
+      </section>
+      <section class="card"><h3><span class="stage-number" aria-hidden="true">03</span> Choose how much to add</h3>
+        <fieldset class="guided-amounts"><legend>Amount in the simulated dish</legend>
+          <label><input type="radio" name="basic-amount" value="0" /> A little</label>
+          <label><input type="radio" name="basic-amount" value="1" checked /> A middle amount</label>
+          <label><input type="radio" name="basic-amount" value="2" /> More</label>
+        </fieldset>
+        <p id="basic-amount-hint" class="guided-hint"></p>
+      </section>
+    </div>
+    <section class="card guided-run">
+      <h3>Your experiment question</h3>
+      <p id="basic-question" class="guided-question" aria-live="polite"></p>
+      <p class="guided-hint">For a fair comparison, change only the amount next time. This is a computer prediction, not a lab measurement or advice about treatment.</p>
+      <div class="run-actions">
+        <button id="basic-run" class="btn btn-primary" type="button">Run experiment</button>
+        <button id="basic-stop" class="btn btn-secondary" type="button" disabled>Stop</button>
+      </div>
+      <p class="guided-hint" id="basic-status" role="status">The model runs on this device. The first run downloads about 4.2 GB.</p>
+    </section>
+  </section>
+  <div class="workbench">
     <!-- COLUMN 1: SMILES Substance Selector & Multi-Modal Perturbation Studio -->
-    <section class="col col-left">
+    <section class="col col-left advanced-only">
       <div class="card">
         <div class="card-header">
           <h2><span class="stage-number" aria-hidden="true">01</span> Reagent Shelf</h2>
@@ -228,7 +268,7 @@
     </section>
 
     <!-- COLUMN 2: Datasets, Controls, Sampling Levers & Prompt -->
-    <section class="col col-center">
+    <section class="col col-center advanced-only">
       <div class="card">
         <div class="card-header">
           <h2><span class="stage-number" aria-hidden="true">02</span> Experiment Bench</h2>
@@ -339,17 +379,18 @@
     <section class="col col-right">
       <div class="card">
         <div class="card-header">
-          <h2><span class="stage-number" aria-hidden="true">03</span> Lab Journal</h2>
+          <h2><span class="stage-number" aria-hidden="true">03</span> <span class="basic-only">What the model predicted</span><span class="advanced-only">Lab Journal</span></h2>
           <div class="export-btns">
-            <button class="btn btn-secondary btn-sm" id="btn-export-json" disabled>Export JSON</button>
+            <button class="btn btn-secondary btn-sm" id="btn-export-json" disabled><span class="basic-only">Save result</span><span class="advanced-only">Export JSON</span></button>
             <button class="btn btn-secondary btn-sm advanced-only" id="btn-export-csv" disabled>Export CSV</button>
             <button class="btn btn-secondary btn-sm" id="btn-share-community" type="button" disabled>Share result</button>
           </div>
         </div>
         <p class="muted-note" id="share-community-status" aria-live="polite"></p>
 
+        <div class="guided-summary basic-only" id="basic-result" role="status">Your prediction will appear here after you run the experiment.</div>
         <!-- Live Telemetry -->
-        <div class="telemetry-bar">
+        <div class="telemetry-bar advanced-only">
           <div class="stat-box advanced-only"><span>Prefill</span><strong id="tel-prefill">—</strong></div>
           <div class="stat-box advanced-only"><span>Decode</span><strong id="tel-decode">—</strong></div>
           <div class="stat-box advanced-only"><span>Tokens</span><strong id="tel-tokens">0</strong></div>
@@ -358,7 +399,7 @@
         </div>
 
         <!-- Streaming DEG Feed -->
-        <div class="field-group">
+        <div class="field-group advanced-only">
           <div class="label-row">
             <label>Predicted expression changes <span class="advanced-only">(+GENE / -GENE)</span></label>
             <label class="checkbox-inline advanced-only"><input type="checkbox" id="toggle-raw-stream" /> Raw text</label>
@@ -370,12 +411,12 @@
         </div>
 
         <!-- Interactive SVG Charts -->
-        <div class="tabs-mini" id="chart-tabs">
+        <div class="tabs-mini advanced-only" id="chart-tabs">
           <button class="tab-btn active" data-chart="volcano">Volcano / Ranked LFC</button>
           <button class="tab-btn" data-chart="bars">Up vs Down Bars</button>
           <button class="tab-btn advanced-only" data-chart="compare">Run-vs-Run Diff</button>
         </div>
-        <div class="chart-box" id="chart-box"></div>
+        <div class="chart-box advanced-only" id="chart-box"></div>
 
         <!-- Stage 2 ExpressionDecoder Table -->
         <div class="field-group advanced-only">
@@ -404,16 +445,17 @@
         <!-- Run History / Experiment Queue -->
         <div class="field-group">
           <div class="label-row">
-            <label>Run History &amp; Experiment Queue (<span id="history-count">0</span>)</label>
+            <label><span class="basic-only">Your experiments</span><span class="advanced-only">Run History &amp; Experiment Queue</span> (<span id="history-count">0</span>)</label>
             <button class="btn-link" id="btn-clear-history">Clear</button>
           </div>
           <div class="history-list" id="history-list"></div>
         </div>
       </div>
     </section>
+  </div>
   </main>
 
-  <footer class="research-note"><a href="./agent.html">Open a portable run</a> · <a href="./agent.txt">Agent interface</a></footer>
+  <footer class="research-note advanced-only"><a href="./agent.html">Open a portable run</a> · <a href="./agent.txt">Agent interface</a></footer>
 
   <div class="chart-tooltip" id="chart-tooltip" hidden></div>
 

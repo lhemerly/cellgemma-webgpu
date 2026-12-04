@@ -28,7 +28,7 @@
       <div class="status-pill advanced-only" id="pill-webgpu">WebGPU: probing...</div>
       <div class="status-pill advanced-only" id="pill-wasm">Wasm: loading...</div>
       <div class="status-pill advanced-only" id="pill-model">Model: not loaded</div>
-      <button class="btn btn-secondary btn-sm" id="btn-toggle-loader" aria-controls="loader-panel" aria-expanded="false"><span class="basic-only">Model setup</span><span class="advanced-only">Model &amp; GPU Setup</span></button>
+      <button class="btn btn-secondary btn-sm advanced-only" id="btn-toggle-loader" aria-controls="loader-panel" aria-expanded="false"><span class="basic-only">Model setup</span><span class="advanced-only">Model &amp; GPU Setup</span></button>
     </div>
   </header>
 
@@ -76,7 +76,7 @@
   </section>
 
   <!-- Collapsible Model Loader & WebGPU Diagnostics -->
-  <section class="loader-panel" id="loader-panel" hidden>
+  <section class="loader-panel advanced-only" id="loader-panel" hidden>
     <div class="loader-grid">
       <div class="card">
         <h3>1. Choose and load a model</h3>

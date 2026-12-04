@@ -868,7 +868,7 @@ function wireEvents() {
     } finally {
       if(state.basicLoading){
         const ready=bridge.modelLoaded&&state.trustedCheckpoint&&basicControl();
-        $("basic-status").textContent=ready ? "Model ready. Choose Run experiment to see the prediction." : "Couldn’t get the model and example cells ready. Try again or open Model setup for details.";
+        $("basic-status").textContent=ready ? "Model ready. Choose Run experiment to see the prediction." : "Couldn’t get the model and example cells ready. Try again or switch to Advanced for details.";
         state.basicLoading=false;
       }
       setLoading(false);

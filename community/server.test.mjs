@@ -4,6 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {communityServer} from './server.mjs';
+import {DEFAULT_SIGNATURE_LIMIT,prepareSignature} from '../web/js/signature.js';
 import {referenceId,shareCard} from '../web/js/community-contract.js';
 import {CURATED_MOLECULES} from '../web/js/molecules.js';
 const genes=new Set(['AHR','MYC','RPS27A']);
@@ -64,12 +65,20 @@ test('lab shares only a complete, matched, curated experiment and omits all raw 
   const m=CURATED_MOLECULES.find(x=>x.id==='vorinostat');
   const ctrl={id:'upstream_tahoe_0',dataset:'tahoe',genes:[{gene:'AHR',expr:1}],meanGlobalGenes:['MYC']};
   const req={sourceGenes:ctrl.genes,meanGlobalGenes:ctrl.meanGlobalGenes,perturbations:[{type:'small_molecule',drugName:m.name,smiles:m.smiles,concentration:'1000 nM'}]};
-  const result={stoppedReason:'eos',upGenes:['AHR','AHR'],downGenes:['MYC']};
+  const result=prepareSignature({text:'+AHR +AHR -AHR -MYC',stoppedReason:'eos',tokenCount:12},DEFAULT_SIGNATURE_LIMIT);
   const options={request:req,result,control:ctrl,precision:'q4',trustedCheckpoint:true};
   assert.deepEqual(shareCard(options),card);
   assert.equal(shareCard({...options,request:{...req,rawPrompt:'unreviewed'}}),null);
   assert.equal(shareCard({...options,control:{...ctrl,id:'user-upload'}}),null);
   assert.equal(shareCard({...options,trustedCheckpoint:false}),null);
-  assert.equal(shareCard({...options,result:{...result,stoppedReason:'max_tokens'}}),null);
+  assert.equal(shareCard({...options,result:prepareSignature({text:'+AHR -MYC ',stoppedReason:'max_tokens',tokenCount:1024},DEFAULT_SIGNATURE_LIMIT)}),null);
   assert.equal(shareCard({...options,request:{...req,meanGlobalGenes:['AHR']}}),null);
+});
+
+test("a deliberate 2048-token ranked slice is usable, aborted runs are not",()=>{
+  const text="+AHR -AHR +AHR -MYC +RPS";
+  const max=prepareSignature({text,stoppedReason:"max_tokens",tokenCount:2048},2048);
+  assert.deepEqual([max.upGenes,max.downGenes,max.repeatedGenes,max.signatureStatus],[["AHR"],["MYC"],2,"ranked_slice"]);
+  assert.equal(prepareSignature({text,stoppedReason:"aborted",tokenCount:8},2048).signatureStatus,"incomplete");
+  assert.equal(prepareSignature({text:"no genes",stoppedReason:"eos",tokenCount:8},2048).signatureStatus,"incomplete");
 });

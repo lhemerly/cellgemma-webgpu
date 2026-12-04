@@ -13,7 +13,7 @@ async function request(path,method='GET'){
 function card(run){
   const article=el('article','card');article.id='run-'+run.id;
   const head=el('div','card-head'), titles=el('div');
-  titles.append(el('p','eyebrow','PREDICTED SIGNATURE'),el('h3','',compounds[run.compound]||'Public compound'));
+  titles.append(el('p','eyebrow','TOP-RANKED MODEL PREDICTION'),el('h3','',compounds[run.compound]||'Public compound'));
   head.append(titles);
   if(!run.mine){
     const vote=el('button','vote','+1 · '+run.votes);vote.type='button';vote.setAttribute('aria-pressed',String(run.voted));

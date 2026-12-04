@@ -16,6 +16,7 @@ import { WasmBridge } from "./wasm_bridge.js";
 
 import { shareCard, compounds } from "./community-contract.js";
 import { communityAvailable, shareRun } from "./community-share.js";
+import { DEFAULT_SIGNATURE_LIMIT, prepareSignature } from "./signature.js";
 
 const bridge = new WasmBridge();
 const LOCAL_MODEL = "/models/cellgemma-e4b-q4/manifest.json";
@@ -502,7 +503,7 @@ function getGenConfig() {
     temperature: parseFloat($("lever-temp").value),
     topP: parseFloat($("lever-topp").value),
     topK: parseInt($("lever-topk").value, 10),
-    maxNewTokens: parseInt($("lever-maxtok").value, 10),
+    maxNewTokens: parseInt($("lever-maxtok").value, 10) || DEFAULT_SIGNATURE_LIMIT,
     seed: parseInt($("lever-seed").value, 10) || 42,
   };
 }
@@ -543,8 +544,9 @@ function showBasicResult(run) {
   const comparable = decoded.filter(x => Number.isFinite(x.predictedLfc) && x.predictedLfc !== 0);
   const up = [...new Set(comparable.filter(x => x.predictedLfc > 0).map(x => x.gene))];
   const down = [...new Set(comparable.filter(x => x.predictedLfc < 0).map(x => x.gene))];
-  box.textContent = r.stoppedReason !== "eos" ? "This experiment stopped before the prediction finished. Try it again for a complete result." :
+  box.textContent = r.signatureStatus === "incomplete" ? "The experiment stopped early. Try again for a comparable prediction." :
     !comparable.length ? "The model returned a gene signature. Switch to Advanced to see its details." :
+    (r.signatureStatus === "ranked_slice" ? "This shows the changes the model ranked highest. " : "") +
     "Compared with the cells’ starting state, the model predicted more activity for genes such as " +
     (up.slice(0,3).join(", ") || "none in this result") + ", and less activity for genes such as " +
     (down.slice(0,3).join(", ") || "none in this result") + ". Gene activity is not the same as cells growing or dying.";
@@ -575,12 +577,13 @@ async function runSingleExperiment(customLabel = null, customRequest = null, gui
   $("tel-down").textContent = "0";
 
   const req = customRequest || buildExperimentRequest();
-  const cfg = guidedControl ? {temperature:0,topP:1,topK:1,maxNewTokens:8192,seed:42} : getGenConfig();
+  const cfg = guidedControl ? {temperature:0,topP:1,topK:1,maxNewTokens:DEFAULT_SIGNATURE_LIMIT,seed:42} : getGenConfig();
   let upCount = 0;
   let downCount = 0;
+  const streamedGenes = new Set();
 
   try {
-    const result = await bridge.generate(req, cfg, {
+    const rawResult = await bridge.generate(req, cfg, {
       onPrefillProgress: (done, total) => {
         $("run-status-line").textContent = `Prefill: ${done}/${total} tokens...`;
       },
@@ -596,6 +599,8 @@ async function runSingleExperiment(customLabel = null, customRequest = null, gui
         $("run-status-line").textContent = `Decoding token ${ev.step}...`;
       },
       onDeg: (deg) => {
+        if (streamedGenes.has(deg.gene)) return;
+        streamedGenes.add(deg.gene);
         const pill = document.createElement("span");
         pill.className = `deg-pill ${deg.sign === "+" ? "up" : "down"}`;
         pill.textContent = `${deg.sign}${deg.gene}`;
@@ -607,10 +612,11 @@ async function runSingleExperiment(customLabel = null, customRequest = null, gui
       },
     });
 
+    const result = prepareSignature(rawResult,cfg.maxNewTokens);
     const control = guidedControl || activeControl();
     const dataset = guidedControl ? "tahoe" : state.dataset;
     const controlExpr = getControlExprMap(control);
-    const decoded = !control?.placeholder && control?.dataset === dataset && control?.meanGlobalGenes?.length
+    const decoded = result.signatureStatus !== "incomplete" && !control?.placeholder && control?.dataset === dataset && control?.meanGlobalGenes?.length
       ? bridge.decodeExpression(dataset, result.upGenes || [], result.downGenes || [], controlExpr)
       : [];
 
@@ -631,9 +637,9 @@ async function runSingleExperiment(customLabel = null, customRequest = null, gui
 
     displayRun(runRecord);
     renderHistory();
-    if (guidedControl) $("basic-status").textContent = result.stoppedReason === "eos" ? "Prediction ready. See what the model predicted below." : "This prediction did not finish.";
+    if (guidedControl) $("basic-status").textContent = result.signatureStatus === "incomplete" ? "This prediction did not finish." : "Prediction ready. See what the model ranked highest below.";
     $("run-status-line").style.color = "var(--up)";
-    $("run-status-line").textContent = `Completed (${result.stoppedReason}) · ${result.decodeTokPerSec?.toFixed(1) || "—"} tok/s`;
+    $("run-status-line").textContent = result.signatureStatus === "ranked_slice" ? `Top-ranked signature · ${result.generationLimit} output tokens` : result.signatureStatus === "model_stop" ? "Prediction ready (model stopped)" : "Incomplete prediction";
   } catch (err) {
     $("run-status-line").style.color = "var(--down)";
     $("run-status-line").textContent = `Error: ${err.message}`;

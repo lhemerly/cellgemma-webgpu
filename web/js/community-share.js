@@ -15,7 +15,7 @@ export async function shareRun(card, displayName){
   dialog.setAttribute('aria-labelledby','share-dialog-heading');
   const heading=document.createElement('h2');heading.id='share-dialog-heading';heading.textContent='Share this prediction?';
   const description=document.createElement('p');
-  description.textContent=displayName+' · A549 Tahoe reference · '+card.concentrationUm+' µM · '+card.precision.toUpperCase()+'. The public card includes '+(card.up.length+card.down.length)+' predicted gene directions. Your prompt, raw expression profile, local files and account details stay private.';
+  description.textContent=displayName+' · A549 Tahoe reference · '+card.concentrationUm+' µM · '+card.precision.toUpperCase()+'. The public card includes '+(card.up.length+card.down.length)+' top-ranked predicted gene directions. Your prompt, raw expression profile, local files and account details stay private.';
   const action=document.createElement('button');action.type='button';action.className='btn btn-primary';action.textContent='Publish card';
   const cancel=document.createElement('button');cancel.type='button';cancel.className='btn btn-secondary';cancel.textContent='Keep private';
   dialog.append(heading,description,cancel,document.createTextNode(' '),action);document.body.append(dialog);

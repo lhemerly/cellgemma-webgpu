@@ -9,7 +9,7 @@ export const precisions = ['q4','q8','bf16'];
 export function shareCard({ request, result, control, precision, trustedCheckpoint }) {
   if (!trustedCheckpoint || request?.rawPrompt || control?.id !== 'upstream_tahoe_0' ||
       control?.dataset !== 'tahoe' || control?.placeholder || !control.meanGlobalGenes?.length ||
-      !precisions.includes(precision) || result?.stoppedReason !== 'eos' || request.perturbations?.length !== 1) return null;
+      !precisions.includes(precision) || !['model_stop','ranked_slice'].includes(result?.signatureStatus) || request.perturbations?.length !== 1) return null;
   if (!request.sourceGenes?.length || !request.meanGlobalGenes?.length) return null;
   const symbols = v=>v.map(x=>typeof x==='string'?x:x.gene).join(' ');
   const expectedSource = control.genes.filter(x=>x.expr>0).slice(0,1000);

@@ -14,10 +14,13 @@ import {
 } from "./charts.js";
 import { WasmBridge } from "./wasm_bridge.js";
 
+import { shareCard, compounds } from "./community-contract.js";
+import { communityAvailable, shareRun } from "./community-share.js";
+
 const bridge = new WasmBridge();
 const LOCAL_MODEL = "/models/cellgemma-e4b-q4/manifest.json";
 const HOSTED_MODEL = "https://huggingface.co/lhemerly/cellgemma-e4b-q4-webgpu/resolve/main/manifest.json";
-const isPublicDemo = location.hostname === "lhemerly.github.io";
+const isPublicDemo = ["lhemerly.github.io","cellgemma-workbench.lhemerly.chatgpt.site"].includes(location.hostname);
 const PRECISIONS = {
   q4: { label: "Q4", local: LOCAL_MODEL, pleMode: "cpu", budgetGiB: 8 },
   q8: { label: "Q8", local: "/models/cellgemma-e4b-q8/manifest.json", pleMode: "cpu", budgetGiB: 8 },
@@ -45,6 +48,8 @@ const state = {
   precision: "q4",
   pleMode: "cpu",
   loadingModel: false,
+  trustedCheckpoint: false,
+  communityConnected: false,
   activeChart: "volcano",
   isRunning: false,
   queue: [],
@@ -91,6 +96,11 @@ async function initApp() {
 
   const diag = await bridge.init();
   updateDiagnosticsUi(diag);
+  communityAvailable().then(connected => {
+    state.communityConnected = connected;
+    const run = state.history.find(x => x.id === state.activeRunId);
+    if (run) displayRun(run);
+  });
   if (!isPublicDemo) await autoDetectLocalAssets();
 }
 
@@ -569,6 +579,7 @@ async function runSingleExperiment(customLabel = null, customRequest = null) {
       timestamp: new Date().toLocaleTimeString(),
       result,
       decoded,
+      community: shareCard({request:req,result,control,precision:state.precision,trustedCheckpoint:state.trustedCheckpoint}),
     };
 
     state.history.unshift(runRecord);
@@ -621,6 +632,13 @@ function displayRun(run) {
 
   $("btn-export-json").disabled = false;
   $("btn-export-csv").disabled = false;
+  const share = $("btn-share-community");
+  if (share) {
+    share.disabled = !run.community || !state.communityConnected;
+    share.title = state.communityConnected ? (run.community ? "Review and share this result" : "Available for completed public-reference runs") : "Community storage is not connected on this host";
+    const status = $("share-community-status");
+    if (status) status.textContent = "";
+  }
 
   renderDegTable(run.decoded);
   renderActiveChart();
@@ -740,7 +758,9 @@ function wireEvents() {
     try {
       $("pill-model").textContent = "Model: loading...";
       $("pill-model").className = "status-pill warn";
+      state.trustedCheckpoint = false;
       await bridge.loadFromUrl(url, { pleMode: state.pleMode, onProgress });
+      state.trustedCheckpoint = url === HOSTED_MODEL && state.precision === "q4";
       try {
         const assetBase = new URL(".", new URL(url, location.href));
         const res = await fetch(new URL("controls_sample.json", assetBase));
@@ -786,6 +806,7 @@ function wireEvents() {
     setLoading(true);
     try {
       $("pill-model").textContent = "Model: loading...";
+      state.trustedCheckpoint = false;
       await bridge.loadFromFiles(files, { pleMode: state.pleMode, onProgress });
       $("pill-model").textContent = "Model: loaded (local)";
       $("pill-model").className = "status-pill ok";
@@ -823,6 +844,7 @@ function wireEvents() {
         }
       }
       await walk(dirHandle);
+      state.trustedCheckpoint = false;
       await bridge.loadFromFiles(files, { pleMode: state.pleMode, onProgress });
       $("pill-model").textContent = "Model: loaded (FS)";
       $("pill-model").className = "status-pill ok";
@@ -1022,8 +1044,33 @@ function wireEvents() {
     state.history = [];
     state.queue = [];
     state.activeRunId = null;
+    if ($("btn-share-community")) $("btn-share-community").disabled = true;
+    if ($("share-community-status")) $("share-community-status").replaceChildren();
     renderHistory();
     renderActiveChart();
+  });
+
+  $("btn-share-community")?.addEventListener("click", async () => {
+    const run = state.history.find(x => x.id === state.activeRunId);
+    if (!run?.community || !state.communityConnected) return;
+    const button = $("btn-share-community"), status = $("share-community-status");
+    button.disabled = true;
+    try {
+      const posted = await shareRun(run.community, compounds[run.community.compound]);
+      if (!posted) return;
+      const link = document.createElement("a");
+      link.href = "./community.html#run-" + posted.id;
+      link.textContent = posted.duplicate ? "View existing card" : "View your published card";
+      status.replaceChildren(link);
+    } catch (error) {
+      status.textContent = error.message;
+      if (error.signInPath) {
+        const link = document.createElement("a");
+        link.href = error.signInPath; link.target = "_blank"; link.rel = "noopener";
+        link.textContent = " Sign in in a new tab, then return to this run."; status.append(link);
+      }
+    }
+    finally { button.disabled = !state.history.find(x => x.id === state.activeRunId)?.community; }
   });
 
   $("btn-export-json").addEventListener("click", () => {

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Community Journal · CellGemma</title>
+<meta name="description" content="Explore research predictions shared by the CellGemma community.">
+<link rel="stylesheet" href="./community.css">
+</head>
+<body>
+<header class="mast">
+  <a class="brand" href="./community.html">⬡ <span>CellGemma <small>PERTURBATION LAB</small></span></a>
+  <nav aria-label="Main"><a aria-current="page" href="./community.html">Community</a><a href="./index.html">Open lab ↗</a></nav>
+</header>
+<main>
+  <section class="hero">
+    <p class="eyebrow">THE OPEN LAB NOTEBOOK</p>
+    <h1>What did the cells say?</h1>
+    <p>Browse predictions shared by other explorers. Give a +1 to results worth a closer look.</p>
+    <a class="cta" href="./index.html">Open the workbench <span aria-hidden="true">↗</span></a>
+  </section>
+  <aside class="notice"><strong>Model predictions</strong> · Votes show community interest, not scientific validation.</aside>
+  <section aria-labelledby="feed-title">
+    <div class="toolbar">
+      <div><p class="eyebrow">FIELD NOTES</p><h2 id="feed-title">Community journal</h2></div>
+      <div class="tabs" role="group" aria-label="Sort results">
+        <button data-sort="trending" aria-pressed="true">Trending</button>
+        <button data-sort="top" aria-pressed="false">Top</button>
+        <button data-sort="new" aria-pressed="false">New</button>
+      </div>
+    </div>
+    <p class="feed-note" id="feed-note">Ranked by +1s in the last seven days.</p>
+    <p role="status" id="feed-status">Loading shared results…</p>
+    <div id="feed" class="feed"></div>
+    <noscript>Enable JavaScript to browse and vote on shared results.</noscript>
+  </section>
+</main>
+<footer>CellGemma community · Published cards contain predicted gene signatures and public reference metadata.</footer>
+<script type="module" src="./js/community-feed.js"></script>
+</body>
+</html>
